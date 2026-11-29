@@ -471,4 +471,91 @@ test('Phase 4B Frontend Auth & RBAC Suite', async (t) => {
       await env.server.close()
     }
   })
+
+  await t.test('10. Administrator assignment management uses /admin/assignments endpoints and removes legacy patient-access', async () => {
+    setupBrowserGlobals()
+    const env = await loadFrontendModules({
+      VITE_DEMO_MODE: 'false',
+      VITE_SUPABASE_URL: 'https://test.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'anon-key',
+    })
+    try {
+      const { React, renderToStaticMarkup, authMod } = env
+      globalThis.React = React
+      const adminPageMod = await env.server.ssrLoadModule('/src/pages/AdminManagement.jsx')
+      const AdminManagement = adminPageMod.default
+      const { AuthContext } = authMod
+
+      assert.equal(env.api.updateUserPatientAccess, undefined, 'Legacy updateUserPatientAccess must be removed')
+
+      const requests = []
+      env.api.setAuthToken('admin-jwt')
+      globalThis.fetch = async (url, opts = {}) => {
+        requests.push({ url, method: opts.method || 'GET', body: opts.body || null })
+        if (url.endsWith('/admin/assignments')) {
+          if (opts.method === 'POST') {
+            return new Response(JSON.stringify({ id: 42, clinician_id: 'c1', patient_id: 1, revoked_at: null }), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
+          return new Response(JSON.stringify([{ id: 42, clinician_id: 'c1', patient_id: 1, revoked_at: null }]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (url.endsWith('/admin/assignments/42/revoke')) {
+          return new Response(JSON.stringify({ id: 42, revoked_at: '2026-11-29T12:00:00Z' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+
+      const listRes = await env.api.getAdminAssignments()
+      assert.equal(listRes.length, 1)
+      const createRes = await env.api.createAdminAssignment('c1', 1)
+      assert.equal(createRes.id, 42)
+      const revokeRes = await env.api.revokeAdminAssignment(42)
+      assert.ok(revokeRes.revoked_at)
+
+      assert.deepEqual(
+        requests.map((r) => `${r.method} ${new URL(r.url).pathname}`),
+        [
+          'GET /api/v1/admin/assignments',
+          'POST /api/v1/admin/assignments',
+          'POST /api/v1/admin/assignments/42/revoke',
+        ],
+      )
+
+      const html = renderToStaticMarkup(
+        React.createElement(
+          AuthContext.Provider,
+          {
+            value: {
+              user: { id: 'admin-1', email: 'admin@test.org', role: 'administrator', patient_ids: [] },
+              token: 'admin-jwt',
+              isAuthenticated: true,
+              role: 'administrator',
+              permissions: ['admin:manage_users'],
+              patient_ids: [],
+              loading: false,
+              authError: null,
+              passwordRecovery: false,
+              isSupabaseConfigured: true,
+              login: async () => {},
+              logout: async () => {},
+              signOut: async () => {},
+            },
+          },
+          React.createElement(AdminManagement),
+        ),
+      )
+      assert.ok(html.includes('Authoritative Clinician-Patient Assignments'))
+      assert.ok(html.includes('Assign Patient'))
+    } finally {
+      await env.server.close()
+    }
+  })
 })

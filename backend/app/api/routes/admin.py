@@ -38,18 +38,85 @@ def list_users(
     current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.ADMINISTRATOR)),
     db: Session = Depends(get_db),
 ) -> List[UserResponse]:
-    """List users from Supabase auth.users with their active app_metadata. Fail-closed on error."""
+    """List users via the protected database gateway without direct auth.users access."""
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database connection is not available.",
         )
 
+    if db.bind and db.bind.dialect.name == "postgresql":
+        token = issue_actor_claim(
+            actor_id=current_user.id,
+            role="administrator",
+            action="LIST_USERS",
+            res_type="USER_DIRECTORY",
+            res_id="ALL",
+        )
+        set_transaction_actor_claim(db, token)
+        try:
+            query = text("""
+                SELECT id, email, role, patient_ids, created_at
+                FROM public.list_auth_users_for_admin()
+            """)
+            rows = db.execute(query).fetchall()
+            users = []
+            for row in rows:
+                role_enum = None
+                if row.role:
+                    try:
+                        role_enum = UserRole(str(row.role).lower())
+                    except ValueError:
+                        pass
+                patient_ids = [str(pid) for pid in (row.patient_ids or [])]
+                users.append(
+                    UserResponse(
+                        id=str(row.id),
+                        email=row.email,
+                        role=role_enum,
+                        patient_ids=patient_ids,
+                        created_at=row.created_at,
+                    )
+                )
+            return users
+        except Exception as exc:
+            db.rollback()
+            err_msg = str(exc)
+            if "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Only active administrators can list the user directory.",
+                )
+            logger.error(f"Protected user-directory gateway failed: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Unable to retrieve user directory."},
+            ) from exc
+
+    # Isolated SQLite unit-test path: derive patient_ids strictly from clinician_patient_assignments
+    from backend.app.config import settings
+    if settings.ENVIRONMENT != "testing":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Authoritative PostgreSQL user directory is required."},
+        )
+
     try:
         query = text(
-            "SELECT id, email, raw_app_meta_data, created_at FROM auth.users ORDER BY created_at DESC"
+            "SELECT id, email, raw_app_meta_data, created_at FROM auth.users WHERE deleted_at IS NULL ORDER BY created_at DESC"
         )
         rows = db.execute(query).fetchall()
+        active_assignments = (
+            db.query(ClinicianPatientAssignment)
+            .filter(ClinicianPatientAssignment.revoked_at.is_(None))
+            .order_by(ClinicianPatientAssignment.patient_id.asc())
+            .all()
+        )
+        pids_by_clinician: dict[str, List[str]] = {}
+        for assignment in active_assignments:
+            cid = str(assignment.clinician_id)
+            pids_by_clinician.setdefault(cid, []).append(str(assignment.patient_id))
+
         users = []
         for row in rows:
             app_meta = row.raw_app_meta_data or {}
@@ -67,25 +134,22 @@ def list_users(
                 except ValueError:
                     pass
 
-            patient_ids = app_meta.get("patient_ids") or []
-            if isinstance(patient_ids, list):
-                patient_ids = [str(pid) for pid in patient_ids]
-
+            uid = str(row.id)
             users.append(
                 UserResponse(
-                    id=str(row.id),
+                    id=uid,
                     email=row.email,
                     role=role_enum,
-                    patient_ids=patient_ids,
+                    patient_ids=pids_by_clinician.get(uid, []),
                     created_at=row.created_at,
                 )
             )
         return users
     except Exception as exc:
-        logger.error(f"Failed to query auth.users: {exc}")
+        logger.error(f"Failed to query test user directory: {exc}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to retrieve users from database.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Failed to retrieve users from database."},
         )
 
 
@@ -256,6 +320,75 @@ def assign_patient_access(
         status_code=status.HTTP_501_NOT_IMPLEMENTED,
         detail="LEGACY_METADATA_DISABLED: Direct patient ID assignment via app_metadata is permanently disabled. Authoritative clinical access must be granted via /admin/assignments.",
     )
+
+
+@router.get(
+    "/assignments",
+    response_model=List[PatientAssignmentResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List clinician-patient assignments (Administrator only)",
+    description="Retrieve authoritative clinician-patient assignments from clinician_patient_assignments.",
+)
+def list_assignments(
+    active_only: bool = False,
+    current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.ADMINISTRATOR)),
+    db: Session = Depends(get_db),
+) -> List[PatientAssignmentResponse]:
+    """List clinician-patient assignments from the authoritative database table."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection is not available.",
+        )
+
+    if db.bind and db.bind.dialect.name == "postgresql":
+        where_clause = "WHERE revoked_at IS NULL" if active_only else ""
+        query = text(f"""
+            SELECT id, clinician_id, patient_id, assigned_at, assigned_by, revoked_at, revoked_by
+            FROM public.clinician_patient_assignments
+            {where_clause}
+            ORDER BY assigned_at DESC, id DESC
+        """)
+        try:
+            rows = db.execute(query).fetchall()
+            return [
+                PatientAssignmentResponse(
+                    id=row.id,
+                    clinician_id=str(row.clinician_id),
+                    patient_id=row.patient_id,
+                    assigned_at=row.assigned_at,
+                    assigned_by=str(row.assigned_by),
+                    revoked_at=row.revoked_at,
+                    revoked_by=str(row.revoked_by) if row.revoked_by else None,
+                )
+                for row in rows
+            ]
+        except Exception as exc:
+            logger.error(f"Failed to list clinician-patient assignments: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Unable to retrieve patient assignments."},
+            ) from exc
+
+    q = db.query(ClinicianPatientAssignment)
+    if active_only:
+        q = q.filter(ClinicianPatientAssignment.revoked_at.is_(None))
+    rows = q.order_by(
+        ClinicianPatientAssignment.assigned_at.desc(),
+        ClinicianPatientAssignment.id.desc(),
+    ).all()
+    return [
+        PatientAssignmentResponse(
+            id=row.id,
+            clinician_id=str(row.clinician_id),
+            patient_id=row.patient_id,
+            assigned_at=row.assigned_at,
+            assigned_by=str(row.assigned_by),
+            revoked_at=row.revoked_at,
+            revoked_by=str(row.revoked_by) if row.revoked_by else None,
+        )
+        for row in rows
+    ]
 
 
 @router.post(

@@ -187,14 +187,56 @@ export const updateUserRole = async (userId, role) => {
   })
 }
 
-export const updateUserPatientAccess = async (userId, patientIds) => {
+export const getAdminAssignments = async (activeOnly = false) => {
   if (isDemoMode) {
-    return { id: userId, patient_ids: patientIds }
+    return [
+      {
+        id: 1,
+        clinician_id: '550e8400-e29b-41d4-a716-446655440001',
+        patient_id: 1,
+        assigned_at: '2026-11-25T10:00:00Z',
+        assigned_by: '550e8400-e29b-41d4-a716-446655440002',
+        revoked_at: null,
+        revoked_by: null,
+      },
+    ]
   }
-  return request(`/admin/users/${userId}/patient-access`, {
+  const suffix = activeOnly ? '?active_only=true' : ''
+  return asArray(await request(`/admin/assignments${suffix}`))
+}
+
+export const createAdminAssignment = async (clinicianId, patientId) => {
+  if (isDemoMode) {
+    return {
+      id: Date.now(),
+      clinician_id: clinicianId,
+      patient_id: Number(patientId),
+      assigned_at: new Date().toISOString(),
+      assigned_by: '550e8400-e29b-41d4-a716-446655440002',
+      revoked_at: null,
+      revoked_by: null,
+    }
+  }
+  return request('/admin/assignments', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ patient_ids: patientIds }),
+    body: JSON.stringify({
+      clinician_id: clinicianId,
+      patient_id: Number(patientId),
+    }),
+  })
+}
+
+export const revokeAdminAssignment = async (assignmentId) => {
+  if (isDemoMode) {
+    return {
+      id: Number(assignmentId),
+      revoked_at: new Date().toISOString(),
+      revoked_by: '550e8400-e29b-41d4-a716-446655440002',
+    }
+  }
+  return request(`/admin/assignments/${assignmentId}/revoke`, {
+    method: 'POST',
   })
 }
 

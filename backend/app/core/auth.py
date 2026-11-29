@@ -358,6 +358,11 @@ class AuthoritativeStatusError(Exception):
     pass
 
 
+class AssignmentLookupError(AuthoritativeStatusError):
+    """Raised when active patient assignments cannot be queried from the database."""
+    pass
+
+
 _NO_AUTH_SCHEMA_SENTINEL = {"__no_auth_schema__": True}
 
 
@@ -578,8 +583,15 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
 
 
 def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db: Any) -> bool:
-    """Verify whether clinician/user has an active (unrevoked) assignment to patient in database."""
+    """Verify whether clinician/user has an active (unrevoked) assignment to patient in database.
+
+    Raises AssignmentLookupError on database or permission failure so callers fail closed (HTTP 503).
+    Returns False only when the query succeeds and no active assignment row exists.
+    """
     from sqlalchemy import text
+    if db is None:
+        raise AssignmentLookupError("Database session is unavailable for patient assignment verification.")
+
     try:
         pid = int(patient_id)
     except (ValueError, TypeError):
@@ -606,19 +618,8 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.debug(f"PostgreSQL active assignment check note: {exc}")
-            try:
-                query_alt = text("""
-                    SELECT 1 FROM clinician_patient_assignments
-                    WHERE clinician_id = CAST(:cid AS uuid)
-                      AND patient_id = :pid
-                      AND revoked_at IS NULL
-                    LIMIT 1
-                """)
-                row = db.execute(query_alt, {"cid": user_id, "pid": pid}).fetchone()
-                return row is not None
-            except Exception:
-                return False
+            logger.error(f"PostgreSQL active assignment check failed for user {user_id}: {exc}")
+            raise AssignmentLookupError("Unable to verify patient assignment.") from exc
     else:
         query = text("""
             SELECT 1 FROM clinician_patient_assignments
@@ -631,13 +632,19 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.debug(f"Active assignment check note: {exc}")
-            return False
+            logger.error(f"Active assignment check failed for user {user_id}: {exc}")
+            raise AssignmentLookupError("Unable to verify patient assignment.") from exc
 
 
 def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
-    """Retrieve list of numeric patient IDs actively assigned to clinician/user in database."""
+    """Retrieve list of numeric patient IDs actively assigned to clinician/user in database.
+
+    Raises AssignmentLookupError on database or permission failure so callers fail closed (HTTP 503).
+    Returns [] only when the query succeeds and no active assignments exist.
+    """
     from sqlalchemy import text
+    if db is None:
+        raise AssignmentLookupError("Database session is unavailable for patient assignment lookup.")
 
     dialect_name = getattr(getattr(db, "bind", None), "dialect", None)
     if dialect_name is None:
@@ -659,18 +666,8 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.debug(f"PostgreSQL active assignments query note: {exc}")
-            try:
-                query_alt = text("""
-                    SELECT patient_id FROM clinician_patient_assignments
-                    WHERE clinician_id = CAST(:cid AS uuid)
-                      AND revoked_at IS NULL
-                    ORDER BY patient_id ASC
-                """)
-                rows = db.execute(query_alt, {"cid": user_id}).fetchall()
-                return [int(r[0]) for r in rows]
-            except Exception:
-                return []
+            logger.error(f"PostgreSQL active assignments query failed for user {user_id}: {exc}")
+            raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
     else:
         query = text("""
             SELECT patient_id FROM clinician_patient_assignments
@@ -682,8 +679,8 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.debug(f"Active assignments query note: {exc}")
-            return []
+            logger.error(f"Active assignments query failed for user {user_id}: {exc}")
+            raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
 
 
 def verify_patient_access(
@@ -714,7 +711,14 @@ def verify_patient_access(
         )
     if user.role == UserRole.CLINICIAN:
         if db is not None:
-            if not has_active_patient_assignment(user.id, patient_id, db):
+            try:
+                is_assigned = has_active_patient_assignment(user.id, patient_id, db)
+            except AssignmentLookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
+                ) from exc
+            if not is_assigned:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={
@@ -733,7 +737,14 @@ def verify_patient_access(
                 )
     elif user.role == UserRole.ADMINISTRATOR:
         if db is not None:
-            if not has_active_patient_assignment(user.id, patient_id, db):
+            try:
+                is_assigned = has_active_patient_assignment(user.id, patient_id, db)
+            except AssignmentLookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
+                ) from exc
+            if not is_assigned:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={

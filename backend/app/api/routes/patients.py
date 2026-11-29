@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.core.auth import (
+    AssignmentLookupError,
     get_active_patient_assignments,
     require_authoritative_user,
     verify_patient_access,
@@ -63,7 +64,13 @@ def list_patients(
             },
         )
 
-    allowed_ids = get_active_patient_assignments(current_user.id, db)
+    try:
+        allowed_ids = get_active_patient_assignments(current_user.id, db)
+    except AssignmentLookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
+        ) from exc
 
     # If clinician or admin without active assigned patients, return empty result
     if not allowed_ids:

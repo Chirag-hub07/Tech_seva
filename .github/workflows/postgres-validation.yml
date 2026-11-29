@@ -8,6 +8,7 @@ on:
     paths:
       - 'database/migrations/phase_3b/**'
       - 'database/migrations/phase_3c/**'
+      - 'database/migrations/phase_4c/**'
       - 'backend/app/**'
       - 'backend/tests/**'
       - 'scripts/**'
@@ -75,17 +76,18 @@ jobs:
 
       - name: Execute Phase 3C Database Actor Claims & Write-Path Integration Suite
         env:
+          ALLOW_LOCAL_PG_TESTS: "1"
           TEST_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
           TEST_BACKEND_ROLE_URL: postgresql://exacerbalert_backend:disposable_backend_ci_password_123@localhost:5432/exacerbalert_ci
           ENVIRONMENT: testing
           ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
         run: |
-          pytest backend/tests/test_phase_3c_postgres.py -v -s --tb=short
+          pytest backend/tests/test_phase_3c_postgres.py backend/tests/test_runtime_db_identity.py -v -s --tb=short
 
       - name: Execute Signing Key Provisioner Security Test Suite
         env:
           TEST_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
-          DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
+          PROVISIONER_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
           ENVIRONMENT: testing
           ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
         run: |

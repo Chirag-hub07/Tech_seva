@@ -1034,7 +1034,7 @@ def test_assignment_lookup_failure_never_falls_back_to_jwt_claims(
     mock_db_session: Session,
     monkeypatch,
 ):
-    """If assignment lookup fails in DB, /auth/me and /patients/1 never fall back to JWT patient_ids."""
+    """If assignment lookup fails in DB, /auth/me, /patients, and /patients/1 fail closed with 503."""
     clinician_id = "550e8400-e29b-41d4-a716-446655440020"
     token = make_jwt(
         sub=clinician_id,
@@ -1050,10 +1050,106 @@ def test_assignment_lookup_failure_never_falls_back_to_jwt_claims(
     mock_db_session.commit()
 
     r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert r_me.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+    r_list = raw_client.get("/api/v1/patients", headers=auth_header)
+    assert r_list.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert r_list.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+    r_p1 = raw_client.get("/api/v1/patients/1", headers=auth_header)
+    assert r_p1.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert r_p1.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+
+def test_genuine_empty_assignments_returns_empty_list_and_denies_patient_403(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """Genuine zero assignments returns 200 [] on /auth/me and /patients, and 403 on /patients/1."""
+    clinician_id = "550e8400-e29b-41d4-a716-446655440020"
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician.empty@exacerbalert.org",
+        role="clinician",
+        patient_ids=[],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
     assert r_me.status_code == status.HTTP_200_OK
     assert r_me.json()["patient_ids"] == []
+
+    r_list = raw_client.get("/api/v1/patients", headers=auth_header)
+    assert r_list.status_code == status.HTTP_200_OK
+    assert r_list.json()["items"] == []
 
     r_p1 = raw_client.get("/api/v1/patients/1", headers=auth_header)
     assert r_p1.status_code == status.HTTP_403_FORBIDDEN
     assert r_p1.json()["error"]["code"] == "FORBIDDEN_PATIENT_ACCESS"
+
+
+def test_admin_list_create_revoke_assignments_workflow(
+    raw_client: TestClient,
+    admin_token: str,
+    mock_db_session: Session,
+):
+    """Administrator can list, create, and revoke authoritative clinician-patient assignments."""
+    clinician_id = "550e8400-e29b-41d4-a716-446655440020"
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # Initial seeded active count
+    r0 = raw_client.get("/api/v1/admin/assignments?active_only=true", headers=admin_headers)
+    assert r0.status_code == status.HTTP_200_OK
+    initial_active_count = len(r0.json())
+
+    # Create assignment
+    r_create = raw_client.post(
+        "/api/v1/admin/assignments",
+        headers=admin_headers,
+        json={"clinician_id": clinician_id, "patient_id": 99},
+    )
+    assert r_create.status_code == status.HTTP_201_CREATED
+    created = r_create.json()
+    assert created["clinician_id"] == clinician_id
+    assert created["patient_id"] == 99
+    assert created["revoked_at"] is None
+    assignment_id = created["id"]
+
+    # List reflects active assignment
+    r1 = raw_client.get("/api/v1/admin/assignments?active_only=true", headers=admin_headers)
+    assert r1.status_code == status.HTTP_200_OK
+    assert len(r1.json()) == initial_active_count + 1
+    assert any(a["id"] == assignment_id for a in r1.json())
+
+    # Revoke assignment
+    r_revoke = raw_client.post(
+        f"/api/v1/admin/assignments/{assignment_id}/revoke",
+        headers=admin_headers,
+    )
+    assert r_revoke.status_code == status.HTTP_200_OK
+    assert r_revoke.json()["revoked_at"] is not None
+
+    # active_only=true excludes revoked; full list retains audit record
+    r2_active = raw_client.get("/api/v1/admin/assignments?active_only=true", headers=admin_headers)
+    assert r2_active.status_code == status.HTTP_200_OK
+    assert len(r2_active.json()) == initial_active_count
+    assert not any(a["id"] == assignment_id for a in r2_active.json())
+
+    r2_all = raw_client.get("/api/v1/admin/assignments", headers=admin_headers)
+    assert r2_all.status_code == status.HTTP_200_OK
+    assert any(a["id"] == assignment_id and a["revoked_at"] is not None for a in r2_all.json())
+
+
+def test_clinician_cannot_list_assignments_403(
+    raw_client: TestClient,
+    clinician_token: str,
+):
+    """Non-administrator cannot list clinician-patient assignments via /admin/assignments."""
+    r = raw_client.get(
+        "/api/v1/admin/assignments",
+        headers={"Authorization": f"Bearer {clinician_token}"},
+    )
+    assert r.status_code == status.HTTP_403_FORBIDDEN
+    assert r.json()["error"]["code"] == "FORBIDDEN_ROLE"
 

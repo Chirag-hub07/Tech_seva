@@ -844,7 +844,7 @@ def test_main_cli_execution_success_and_zero_leakage(monkeypatch, capsys):
 
         monkeypatch.setenv("ACTOR_CLAIM_ACTIVE_KID", test_kid)
         monkeypatch.setenv("ACTOR_CLAIM_SECRET_FILE", tmp_secret_file)
-        monkeypatch.setenv("DATABASE_URL", TEST_DB_URL)
+        monkeypatch.setenv("PROVISIONER_DATABASE_URL", TEST_DB_URL)
 
         main()
 
@@ -852,3 +852,27 @@ def test_main_cli_execution_success_and_zero_leakage(monkeypatch, capsys):
         assert f"SUCCESS: Signing key '{test_kid}' provisioned safely in auth_internal.signing_keys." in out
         assert SAMPLE_SECRET_B64 not in out
         assert SAMPLE_SECRET_B64 not in err
+
+
+def test_main_requires_provisioner_database_url_without_fallback(monkeypatch, capsys):
+    """Provisioner must require PROVISIONER_DATABASE_URL and never fall back to DATABASE_URL."""
+    with secure_test_tempdir() as tmp_dir:
+        abs_tmp_dir = os.path.abspath(tmp_dir)
+        tmp_secret_file = os.path.join(abs_tmp_dir, "cli_no_fallback.secret")
+        with open(tmp_secret_file, "w", encoding="utf-8") as f:
+            f.write(SAMPLE_SECRET_B64 + "\n")
+
+        if os.name != "nt":
+            os.chmod(abs_tmp_dir, 0o700)
+            os.chmod(tmp_secret_file, 0o600)
+
+        monkeypatch.setenv("ACTOR_CLAIM_ACTIVE_KID", "no-fallback-kid")
+        monkeypatch.setenv("ACTOR_CLAIM_SECRET_FILE", tmp_secret_file)
+        monkeypatch.delenv("PROVISIONER_DATABASE_URL", raising=False)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://exacerbalert_backend:pw@localhost:5432/exacerbalert_ci")
+
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+        _, err = capsys.readouterr()
+        assert "PROVISIONER_DATABASE_URL" in err

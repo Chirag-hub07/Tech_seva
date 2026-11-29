@@ -436,9 +436,9 @@ def main() -> None:
     secret_str = open_and_validate_secret_file(secret_file)
     validate_secret_format_and_length(secret_str)
 
-    database_url = os.environ.get("DATABASE_URL")
+    database_url = os.environ.get("PROVISIONER_DATABASE_URL")
     if not database_url:
-        fail_closed("DATABASE_URL environment variable is mandatory and cannot be empty.")
+        fail_closed("PROVISIONER_DATABASE_URL environment variable is mandatory and cannot be empty.")
 
     provision_key(kid, secret_str, database_url)
     print(f"SUCCESS: Signing key '{kid}' provisioned safely in auth_internal.signing_keys.")

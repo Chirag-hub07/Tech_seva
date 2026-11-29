@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import settings
 from backend.app.core.auth import (
+    AssignmentLookupError,
     create_dev_token,
     get_active_patient_assignments,
     require_authoritative_user,
@@ -127,7 +128,21 @@ def get_me(
 ) -> AuthMeResponse:
     """Return active authenticated user context backed by authoritative DB status and assignments."""
     if db is not None:
-        active_pids = [str(pid) for pid in get_active_patient_assignments(current_user.id, db)]
+        try:
+            active_pids = [str(pid) for pid in get_active_patient_assignments(current_user.id, db)]
+        except AssignmentLookupError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
+            ) from exc
+    elif settings.ENVIRONMENT != "testing":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "AUTH_STATUS_UNAVAILABLE",
+                "message": "Database session is unavailable for patient assignment lookup.",
+            },
+        )
     else:
         active_pids = []
 
