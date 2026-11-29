@@ -1,33 +1,65 @@
 import { useEffect, useState } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import RoleGuard from './components/RoleGuard'
 import Sidebar from './components/Sidebar'
 import Topbar from './components/Topbar'
-import { getPatients, isDemoMode } from './services/api'
-import Dashboard from './pages/Dashboard'
-import PatientDetails from './pages/PatientDetails'
-import SensorMonitoring from './pages/SensorMonitoring'
-import Predictions from './pages/Predictions'
+import { AuthProvider, useAuth } from './context/AuthContext'
+import AdminManagement from './pages/AdminManagement'
 import Alerts from './pages/Alerts'
+import Dashboard from './pages/Dashboard'
 import Login from './pages/Login'
-import { AuthProvider, useAuth } from './auth/AuthContext'
+import PatientDetails from './pages/PatientDetails'
+import Predictions from './pages/Predictions'
+import SensorMonitoring from './pages/SensorMonitoring'
+import { getPatients, isDemoMode } from './services/api'
 
-function ProtectedApp() {
-  const { user, loading, passwordRecovery, signOut } = useAuth()
+export function AppContent() {
+  const { user, isAuthenticated, role, loading, signOut } = useAuth()
+  const location = useLocation()
+
   const [patients, setPatients] = useState([])
   const [selectedPatient, setSelectedPatient] = useState(null)
   const [patientError, setPatientError] = useState('')
   const [isDark, setIsDark] = useState(() => localStorage.getItem('exacerbalert-theme') === 'dark')
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => localStorage.getItem('exacerbalert-sidebar') === 'collapsed')
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(
+    () => localStorage.getItem('exacerbalert-sidebar') === 'collapsed'
+  )
 
   useEffect(() => {
-    if (!user) return
-    getPatients().then((data) => {
-      setPatients(data)
-      const savedId = localStorage.getItem('exacerbalert-selected-patient')
-      const matched = savedId ? data.find((p) => String(p.id) === savedId) : null
-      setSelectedPatient(matched || data[0] || null)
-    }).catch((error) => setPatientError(error.message))
-  }, [user])
+    localStorage.setItem('exacerbalert-theme', isDark ? 'dark' : 'light')
+  }, [isDark])
+
+  useEffect(() => {
+    localStorage.setItem('exacerbalert-sidebar', isSidebarCollapsed ? 'collapsed' : 'expanded')
+  }, [isSidebarCollapsed])
+
+  // Load patients only when user is clinician or has patient assignments
+  useEffect(() => {
+    if (!isAuthenticated || role === 'administrator') {
+      setPatients([])
+      setSelectedPatient(null)
+      return
+    }
+
+    let isSubscribed = true
+    getPatients()
+      .then((data) => {
+        if (!isSubscribed) return
+        setPatients(data)
+        const savedId = localStorage.getItem('exacerbalert-selected-patient')
+        const matched = savedId ? data.find((p) => String(p.id) === savedId) : null
+        setSelectedPatient(matched || data[0] || null)
+        setPatientError('')
+      })
+      .catch((error) => {
+        if (!isSubscribed) return
+        setPatientError(error.message)
+      })
+
+    return () => {
+      isSubscribed = false
+    }
+  }, [isAuthenticated, role])
 
   const handleSelectPatient = (patient) => {
     setSelectedPatient(patient)
@@ -36,12 +68,23 @@ function ProtectedApp() {
     }
   }
 
-  useEffect(() => { localStorage.setItem('exacerbalert-theme', isDark ? 'dark' : 'light') }, [isDark])
-  useEffect(() => { localStorage.setItem('exacerbalert-sidebar', isSidebarCollapsed ? 'collapsed' : 'expanded') }, [isSidebarCollapsed])
+  if (loading) {
+    return (
+      <div className="auth-loading">
+        <span />
+        Verifying authentication session...
+      </div>
+    )
+  }
 
-  if (loading) return <div className="auth-loading"><span />Loading secure workspace...</div>
-  if (passwordRecovery) return <Login />
-  if (!user) return <Login />
+  if (!isAuthenticated) {
+    return (
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    )
+  }
 
   const shared = {
     patients,
@@ -56,22 +99,80 @@ function ProtectedApp() {
     user,
     signOut,
   }
-  return <div className={`app-shell ${isDark ? 'theme-dark' : ''} ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
-    <Sidebar collapsed={isSidebarCollapsed} />
-    <main className="main-content">
-      <Topbar {...shared} />
-      <Routes>
-        <Route path="/dashboard" element={<Dashboard {...shared} />} />
-        <Route path="/patients" element={<PatientDetails {...shared} />} />
-        <Route path="/monitoring" element={<SensorMonitoring {...shared} />} />
-        <Route path="/predictions" element={<Predictions {...shared} />} />
-        <Route path="/alerts" element={<Alerts {...shared} />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
-      </Routes>
-    </main>
-  </div>
+
+  const defaultRedirect = role === 'administrator' ? '/admin' : '/dashboard'
+
+  return (
+    <div className={`app-shell ${isDark ? 'theme-dark' : ''} ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+      <Sidebar collapsed={isSidebarCollapsed} />
+      <main className="main-content">
+        <Topbar {...shared} />
+        <Routes>
+          <Route path="/login" element={isAuthenticated ? <Navigate to={defaultRedirect} replace /> : <Login />} />
+
+          {/* Clinical Views (Clinician only) */}
+          <Route
+            path="/dashboard"
+            element={
+              <RoleGuard allowedRoles={['clinician']}>
+                <Dashboard {...shared} />
+              </RoleGuard>
+            }
+          />
+          <Route
+            path="/patients"
+            element={
+              <RoleGuard allowedRoles={['clinician']}>
+                <PatientDetails {...shared} />
+              </RoleGuard>
+            }
+          />
+          <Route
+            path="/monitoring"
+            element={
+              <RoleGuard allowedRoles={['clinician']}>
+                <SensorMonitoring {...shared} />
+              </RoleGuard>
+            }
+          />
+          <Route
+            path="/predictions"
+            element={
+              <RoleGuard allowedRoles={['clinician']}>
+                <Predictions {...shared} />
+              </RoleGuard>
+            }
+          />
+          <Route
+            path="/alerts"
+            element={
+              <RoleGuard allowedRoles={['clinician']}>
+                <Alerts {...shared} />
+              </RoleGuard>
+            }
+          />
+
+          {/* Administrator Views */}
+          <Route
+            path="/admin"
+            element={
+              <RoleGuard allowedRoles={['administrator']}>
+                <AdminManagement />
+              </RoleGuard>
+            }
+          />
+
+          <Route path="*" element={<Navigate to={defaultRedirect} replace />} />
+        </Routes>
+      </main>
+    </div>
+  )
 }
 
 export default function App() {
-  return <AuthProvider><ProtectedApp /></AuthProvider>
+  return (
+    <AuthProvider>
+      <AppContent />
+    </AuthProvider>
+  )
 }
