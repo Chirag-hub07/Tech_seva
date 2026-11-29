@@ -14,7 +14,7 @@ import SensorMonitoring from './pages/SensorMonitoring'
 import { getPatients, isDemoMode } from './services/api'
 
 function AppContent() {
-  const { user, isAuthenticated, role, loading } = useAuth()
+  const { user, isAuthenticated, role, loading, signOut } = useAuth()
   const location = useLocation()
 
   const [patients, setPatients] = useState([])
@@ -46,7 +46,9 @@ function AppContent() {
       .then((data) => {
         if (!isSubscribed) return
         setPatients(data)
-        setSelectedPatient(data[0] ?? null)
+        const savedId = localStorage.getItem('exacerbalert-selected-patient')
+        const matched = savedId ? data.find((p) => String(p.id) === savedId) : null
+        setSelectedPatient(matched || data[0] || null)
         setPatientError('')
       })
       .catch((error) => {
@@ -59,10 +61,18 @@ function AppContent() {
     }
   }, [isAuthenticated, role])
 
+  const handleSelectPatient = (patient) => {
+    setSelectedPatient(patient)
+    if (patient?.id) {
+      localStorage.setItem('exacerbalert-selected-patient', String(patient.id))
+    }
+  }
+
   if (loading) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <p style={{ color: 'var(--color-text-muted)' }}>Verifying authentication session...</p>
+      <div className="auth-loading">
+        <span />
+        Verifying authentication session...
       </div>
     )
   }
@@ -74,13 +84,15 @@ function AppContent() {
   const shared = {
     patients,
     selectedPatient,
-    setSelectedPatient,
+    setSelectedPatient: handleSelectPatient,
     patientError,
     isDemoMode,
     isDark,
     setIsDark,
     isSidebarCollapsed,
     setIsSidebarCollapsed,
+    user,
+    signOut,
   }
 
   const defaultRedirect = role === 'administrator' ? '/admin' : '/dashboard'

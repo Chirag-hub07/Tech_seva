@@ -1,4 +1,4 @@
-import { HeartPulse, KeyRound, Lock, LogIn, Mail, ShieldCheck, UserCheck } from 'lucide-react'
+import { Activity, Eye, EyeOff, HeartPulse, LockKeyhole, Mail, ShieldCheck, UserCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
@@ -10,6 +10,7 @@ export default function Login() {
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const [localError, setLocalError] = useState('')
 
@@ -22,8 +23,8 @@ export default function Login() {
     }
     setLoading(true)
     try {
-      await login(email, password)
-      navigate('/dashboard')
+      const loggedInUser = await login(email.trim(), password)
+      navigate(loggedInUser?.role === 'administrator' ? '/admin' : '/dashboard')
     } catch (err) {
       setLocalError(err.message || 'Invalid credentials. Please verify your email and password.')
     } finally {
@@ -37,10 +38,11 @@ export default function Login() {
     try {
       if (role === 'clinician') {
         await login('dr.smith@exacerbalert.org', 'demo-clinician-secret', 'clinician')
+        navigate('/dashboard')
       } else {
         await login('admin@exacerbalert.org', 'demo-admin-secret', 'administrator')
+        navigate('/admin')
       }
-      navigate('/dashboard')
     } catch (err) {
       setLocalError(err.message || 'Quick login failed')
     } finally {
@@ -48,99 +50,106 @@ export default function Login() {
     }
   }
 
+  const displayedError = localError || authError
+
   return (
-    <div className="login-screen" style={{ minHeight: '80vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}>
-      <div className="card" style={{ maxWidth: '480px', width: '100%', padding: '2rem', boxShadow: '0 8px 30px rgba(0,0,0,0.12)' }}>
-        <div style={{ textAlign: 'center', marginBottom: '1.75rem' }}>
-          <div style={{ display: 'inline-flex', padding: '0.75rem', borderRadius: '12px', background: 'rgba(20, 184, 166, 0.1)', color: '#0d9488', marginBottom: '0.75rem' }}>
-            <HeartPulse size={36} />
-          </div>
-          <h1 style={{ fontSize: '1.5rem', margin: '0 0 0.25rem 0' }}>ExacerbAlert</h1>
-          <p className="eyebrow" style={{ color: 'var(--color-text-muted)' }}>SECURE CLINICAL AUTHENTICATION</p>
+    <main className="auth-page">
+      <section className="auth-visual" aria-label="ExacerbAlert product information">
+        <div className="auth-brand">
+          <span className="brand-mark"><HeartPulse /></span>
+          <span>Exacerb<span>Alert</span></span>
         </div>
+        <div className="auth-visual-copy">
+          <p className="eyebrow">COPD EARLY-WARNING SYSTEM</p>
+          <h1>Secure access to patient monitoring</h1>
+          <p>Review longitudinal telemetry and model-supported risk information in one protected workspace.</p>
+        </div>
+        <div className="auth-security-list">
+          <span><ShieldCheck />Protected clinical workspace</span>
+          <span><Activity />Longitudinal monitoring</span>
+          <span><LockKeyhole />Role-based session authentication</span>
+        </div>
+      </section>
 
-        {(localError || authError) && (
-          <div style={{ padding: '0.75rem 1rem', background: 'rgba(225, 29, 72, 0.1)', border: '1px solid rgba(225, 29, 72, 0.2)', borderRadius: '6px', color: '#e11d48', fontSize: '0.9rem', marginBottom: '1.25rem' }}>
-            {localError || authError}
-          </div>
-        )}
+      <section className="auth-panel">
+        <form className="auth-card" onSubmit={handleSignIn}>
+          <p className="eyebrow">WELCOME BACK</p>
+          <h2>Sign in to ExacerbAlert</h2>
+          <p className="auth-subtitle">Use your authorized clinician or administrator account to continue.</p>
 
-        <form onSubmit={handleSignIn} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 500, marginBottom: '0.4rem', color: 'var(--color-text)' }}>
-              Email address
-            </label>
-            <div style={{ position: 'relative' }}>
-              <span style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)' }}>
-                <Mail size={18} />
-              </span>
+          <label className="auth-field">
+            <span>Email address</span>
+            <div>
+              <Mail />
               <input
                 type="email"
-                placeholder="name@hospital.org"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                style={{ width: '100%', padding: '0.65rem 0.75rem 0.65rem 2.5rem', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'var(--color-bg)', color: 'var(--color-text)' }}
+                autoComplete="email"
+                placeholder="name@hospital.org"
               />
             </div>
-          </div>
+          </label>
 
-          <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 500, marginBottom: '0.4rem', color: 'var(--color-text)' }}>
-              Password / Access Token
-            </label>
-            <div style={{ position: 'relative' }}>
-              <span style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)' }}>
-                <Lock size={18} />
-              </span>
+          <label className="auth-field">
+            <span>Password / Access Token</span>
+            <div>
+              <LockKeyhole />
               <input
-                type="password"
-                placeholder="••••••••••••"
+                type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                style={{ width: '100%', padding: '0.65rem 0.75rem 0.65rem 2.5rem', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'var(--color-bg)', color: 'var(--color-text)' }}
+                autoComplete="current-password"
+                placeholder="Enter your password"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff /> : <Eye />}
+              </button>
             </div>
-          </div>
+          </label>
 
-          <button
-            type="submit"
-            className="button button-primary"
-            disabled={loading}
-            style={{ marginTop: '0.5rem', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', padding: '0.75rem' }}
-          >
-            <LogIn size={18} />
-            <span>{loading ? 'Authenticating...' : 'Sign In'}</span>
+          {displayedError && <div className="auth-message error">{displayedError}</div>}
+
+          <button className="auth-submit" type="submit" disabled={loading}>
+            {loading ? 'Authenticating...' : 'Sign in'}
           </button>
-        </form>
 
-        {isDemoMode && (
-          <div style={{ marginTop: '1.75rem', paddingTop: '1.25rem', borderTop: '1px solid var(--color-border)' }}>
-            <p className="eyebrow" style={{ textAlign: 'center', marginBottom: '0.75rem', color: 'var(--color-text-muted)' }}>
-              QUICK ROLE DEMO
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-              <button
-                type="button"
-                className="button"
-                onClick={() => handleQuickLogin('clinician')}
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', fontSize: '0.85rem' }}
-              >
-                <UserCheck size={16} />
-                <span>Dr. Smith (Clinician — Patients 1–5)</span>
-              </button>
-              <button
-                type="button"
-                className="button"
-                onClick={() => handleQuickLogin('administrator')}
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', fontSize: '0.85rem' }}
-              >
-                <ShieldCheck size={16} />
-                <span>System Admin (Administrator)</span>
-              </button>
+          {isDemoMode && (
+            <div style={{ marginTop: '1.5rem', paddingTop: '1.25rem', borderTop: '1px solid var(--line, #e2e8f0)' }}>
+              <p className="eyebrow" style={{ textAlign: 'center', marginBottom: '0.75rem' }}>
+                QUICK ROLE DEMO
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => handleQuickLogin('clinician')}
+                  disabled={loading}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', fontSize: '0.85rem' }}
+                >
+                  <UserCheck size={16} />
+                  <span>Dr. Smith (Clinician — Patients 1–5)</span>
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => handleQuickLogin('administrator')}
+                  disabled={loading}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', fontSize: '0.85rem' }}
+                >
+                  <ShieldCheck size={16} />
+                  <span>System Admin (Administrator)</span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
-      </div>
-    </div>
+          )}
+        </form>
+        <p className="auth-footer">Research prototype · Not for emergency care or diagnostic use</p>
+      </section>
+    </main>
   )
 }

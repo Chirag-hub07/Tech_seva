@@ -1,7 +1,7 @@
 import {
   CircleHelp,
   LockKeyhole,
-  Menu,
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,20 +24,20 @@ export default function Topbar({
   isSidebarCollapsed,
   setIsSidebarCollapsed,
 }) {
-  const { user, role, switchRole, switchDemoRole } = useAuth()
+  const { user, role, switchRole, switchDemoRole, logout } = useAuth()
   const [panel, setPanel] = useState(null)
 
   const content =
     panel === 'security'
       ? {
-          title: 'Authentication & Privacy',
+          title: 'Privacy & Security Protocol',
           icon: <LockKeyhole />,
           body: 'Protected with Supabase Auth and FastAPI ES256 asymmetric signature verification. Least privilege is enforced: Clinicians only access assigned cohorts, and Administrators manage user roles without direct clinical record access.',
         }
       : {
-          title: 'Using ExacerbAlert',
+          title: 'About ExacerbAlert Clinical System',
           icon: <CircleHelp />,
-          body: 'Choose a patient, review the dashboard, explore sensor trends, and review predictions and alerts. Switch roles to evaluate Clinician vs Administrator perspectives.',
+          body: 'ExacerbAlert is a context-aware clinical decision support system for COPD early exacerbation detection. Choose a patient, review telemetry, and inspect model-supported predictions and clinical alerts.',
         }
 
   const isClinician = role === 'clinician'
@@ -46,27 +46,25 @@ export default function Topbar({
   return (
     <>
       <header className="topbar">
-        <button
-          className="icon-button sidebar-toggle"
-          onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
-          aria-label={`${isSidebarCollapsed ? 'Open' : 'Close'} sidebar`}
-          title={`${isSidebarCollapsed ? 'Open' : 'Close'} sidebar`}
-        >
-          {isSidebarCollapsed ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}
-        </button>
-        <button className="icon-button mobile-menu" aria-label="Open menu">
-          <Menu />
-        </button>
-        <div>
-          <p className="eyebrow">COPD EARLY-WARNING SYSTEM</p>
-          <h1>{isAdmin ? 'System Administration' : 'Patient monitoring'}</h1>
+        <div className="topbar-left">
+          <button
+            className="icon-button sidebar-toggle"
+            onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
+            aria-label={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {isSidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
+          <div className="topbar-title-block">
+            <span className="eyebrow">COPD CONTEXT-AWARE SYSTEM</span>
+            <h1>{isAdmin ? 'System Administration' : 'Patient Monitoring & Early Warning'}</h1>
+          </div>
         </div>
 
         <div className="topbar-actions">
-          {/* Active Role Indicator (Interactive switcher strictly in Demo Mode; Read-only badge in Live Mode) */}
           {user && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              {isDemoMode && <span className="demo-badge">Demo data</span>}
+              {isDemoMode && <span className="demo-badge">TOLIFE Demo Data</span>}
               {isDemoMode ? (
                 <button
                   className="button"
@@ -95,11 +93,10 @@ export default function Topbar({
                     alignItems: 'center',
                     gap: '0.35rem',
                     borderRadius: '20px',
-                    border: '1px solid var(--color-border)',
-                    background: 'var(--color-bg-secondary, rgba(0,0,0,0.03))',
-                    color: 'var(--color-text)',
+                    border: '1px solid var(--line, #e2e8f0)',
+                    background: 'var(--surface-subtle, rgba(0,0,0,0.03))',
                   }}
-                  title="Verified role derived from active Supabase session"
+                  title="Verified role derived from active session"
                 >
                   <UserCheck size={14} />
                   <span>
@@ -110,7 +107,6 @@ export default function Topbar({
             </div>
           )}
 
-          {/* Patient Selector (shown for clinicians or users with assigned patients) */}
           {isClinician ? (
             <PatientSelector
               patients={patients}
@@ -121,9 +117,9 @@ export default function Topbar({
             <span
               style={{
                 fontSize: '0.8rem',
-                color: 'var(--color-text-muted)',
+                color: 'var(--muted, #64748b)',
                 padding: '0.4rem 0.75rem',
-                border: '1px dashed var(--color-border)',
+                border: '1px dashed var(--line, #cbd5e1)',
                 borderRadius: '6px',
               }}
             >
@@ -131,13 +127,15 @@ export default function Topbar({
             </span>
           )}
 
+          <div className="topbar-divider" />
+
           <button
             className="icon-button theme-toggle"
             onClick={() => setIsDark(!isDark)}
             aria-label={`Switch to ${isDark ? 'light' : 'dark'} mode`}
             title={`Switch to ${isDark ? 'light' : 'dark'} mode`}
           >
-            {isDark ? <Sun size={18} /> : <Moon size={18} />}
+            {isDark ? <Sun size={17} /> : <Moon size={17} />}
           </button>
           <button
             className="icon-button"
@@ -145,16 +143,26 @@ export default function Topbar({
             aria-label="Privacy and security"
             title="Privacy and security"
           >
-            <ShieldCheck />
+            <ShieldCheck size={17} />
           </button>
           <button
             className="icon-button"
             onClick={() => setPanel('help')}
-            aria-label="Help and usage"
-            title="Help and usage"
+            aria-label="Clinical decision support info"
+            title="System documentation"
           >
-            <CircleHelp />
+            <CircleHelp size={17} />
           </button>
+          {user && (
+            <button
+              className="icon-button logout-button"
+              onClick={logout}
+              aria-label={`Sign out ${user.email || ''}`}
+              title="Sign out"
+            >
+              <LogOut size={17} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -165,17 +173,17 @@ export default function Topbar({
             role="dialog"
             aria-modal="true"
             aria-labelledby="panel-title"
-            onClick={(event) => event.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
           >
             <button className="modal-close" onClick={() => setPanel(null)} aria-label="Close panel">
-              <X size={19} />
+              <X size={18} />
             </button>
             <div className="modal-icon">{content.icon}</div>
-            <p className="eyebrow">EXACERBALERT</p>
+            <p className="eyebrow">EXACERBALERT RESEARCH PROTOCOL</p>
             <h2 id="panel-title">{content.title}</h2>
             <p>{content.body}</p>
             <button className="modal-action" onClick={() => setPanel(null)}>
-              Got it
+              Dismiss
             </button>
           </section>
         </div>

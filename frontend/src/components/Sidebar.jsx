@@ -6,7 +6,6 @@ import {
   LayoutDashboard,
   LogOut,
   Shield,
-  UserCheck,
   Users,
 } from 'lucide-react'
 import { NavLink } from 'react-router-dom'
@@ -14,10 +13,10 @@ import { useAuth } from '../context/AuthContext'
 
 const clinicalItems = [
   ['/dashboard', LayoutDashboard, 'Overview'],
-  ['/patients', Users, 'Patient profile'],
-  ['/monitoring', Activity, 'Sensor monitoring'],
-  ['/predictions', ChartNoAxesCombined, 'Predictions'],
-  ['/alerts', BellRing, 'Alerts'],
+  ['/patients', Users, 'Patient Profile'],
+  ['/monitoring', Activity, 'Sensor Telemetry'],
+  ['/predictions', ChartNoAxesCombined, 'Risk Forecasts'],
+  ['/alerts', BellRing, 'Clinical Alerts'],
 ]
 
 const adminItems = [
@@ -31,45 +30,58 @@ export default function Sidebar({ collapsed }) {
   const isAdmin = role === 'administrator'
 
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar ${collapsed ? 'is-collapsed' : ''}`}>
+      {/* Brand */}
       <div className="brand">
         <span className="brand-mark">
-          <HeartPulse />
+          <HeartPulse size={20} />
         </span>
-        <span>
+        <span className="brand-title">
           Exacerb<span>Alert</span>
         </span>
       </div>
 
+      {/* Navigation */}
       <nav>
-        {/* Clinical Section */}
-        {clinicalItems.map(([to, Icon, label]) => (
-          <NavLink to={to} key={to} title={collapsed ? label : undefined}>
-            <Icon size={19} />
-            <span>{label}</span>
-          </NavLink>
-        ))}
+        {isClinician && (
+          <>
+            <p className="nav-section-label">Clinical Workflow</p>
+            {clinicalItems.map(([to, Icon, label]) => (
+              <NavLink
+                to={to}
+                key={to}
+                title={collapsed ? label : undefined}
+                className={({ isActive }) => (isActive ? 'active' : '')}
+              >
+                <Icon size={19} className="nav-icon" />
+                <span className="nav-text">{label}</span>
+              </NavLink>
+            ))}
+          </>
+        )}
 
-        {/* Administrator Section */}
         {isAdmin && (
           <>
-            <div className="sidebar-section-divider" style={{ margin: '1rem 0 0.5rem 0', padding: '0 1rem', fontSize: '0.75rem', fontWeight: 600, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-              {!collapsed && 'Administration'}
-            </div>
+            <p className="nav-section-label">Administration</p>
             {adminItems.map(([to, Icon, label]) => (
-              <NavLink to={to} key={to} title={collapsed ? label : undefined}>
-                <Icon size={19} />
-                <span>{label}</span>
+              <NavLink
+                to={to}
+                key={to}
+                title={collapsed ? label : undefined}
+                className={({ isActive }) => (isActive ? 'active' : '')}
+              >
+                <Icon size={19} className="nav-icon" />
+                <span className="nav-text">{label}</span>
               </NavLink>
             ))}
           </>
         )}
       </nav>
 
-      {/* User Session Pill in Sidebar Footer */}
-      <div className="sidebar-footer" style={{ borderTop: '1px solid var(--color-border)', paddingTop: '1rem', marginTop: 'auto' }}>
+      {/* Sidebar Footer */}
+      <div className="sidebar-footer">
         {user ? (
-          <div style={{ marginBottom: '0.75rem' }}>
+          <div style={{ marginBottom: '0.75rem', paddingBottom: '0.75rem', borderBottom: '1px solid var(--line, #e2e8f0)' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
               <span
                 style={{
@@ -94,15 +106,19 @@ export default function Sidebar({ collapsed }) {
               </button>
             </div>
             {!collapsed && (
-              <div style={{ fontSize: '0.8rem', color: 'var(--color-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <div style={{ fontSize: '0.8rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {user.email || 'Authenticated'}
               </div>
             )}
           </div>
         ) : null}
-        <div>
-          <span className="status-dot" />Research prototype<br />
-          <small>Not for emergency care</small>
+
+        <div className="sidebar-footer-inner" title="Research Prototype · TOLIFE Study">
+          <span className="status-dot" />
+          <div className="sidebar-footer-text">
+            <strong>COPD Study Prototype</strong>
+            <small>Not for acute triage</small>
+          </div>
         </div>
       </div>
     </aside>
