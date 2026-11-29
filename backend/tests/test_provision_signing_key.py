@@ -9,7 +9,9 @@ duplicate key rejection, and zero secret leakage across logs/exceptions.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -34,10 +36,85 @@ from scripts.provision_signing_key import (
 )
 
 
+def _get_secure_test_root() -> str | None:
+    """Return a trusted test-only temporary root directory outside /tmp on POSIX.
+
+    On POSIX, creates $GITHUB_WORKSPACE/.provisioner-test-secrets (or repository root)
+    with strict 0700 permissions, verifies effective UID ownership, and validates that
+    the entire parent hierarchy satisfies the provisioner's trusted-directory rules.
+    On Windows, returns None so standard platform tempfile handling is used.
+    """
+    if os.name == "nt":
+        return None
+
+    workspace = os.environ.get("GITHUB_WORKSPACE") or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    secure_root = os.path.abspath(os.path.join(workspace, ".provisioner-test-secrets"))
+
+    assert not (secure_root == "/tmp" or secure_root.startswith("/tmp/")), (
+        f"Secure test root must not reside under /tmp on POSIX: {secure_root}"
+    )
+
+    os.makedirs(secure_root, mode=0o700, exist_ok=True)
+    os.chmod(secure_root, 0o700)
+
+    st = os.stat(secure_root)
+    current_euid = os.geteuid()
+    assert st.st_uid == current_euid, (
+        f"Secure test root owner UID {st.st_uid} does not match EUID {current_euid}"
+    )
+    assert stat.S_IMODE(st.st_mode) == 0o700, (
+        f"Secure test root mode must be 0700, got {oct(stat.S_IMODE(st.st_mode))}"
+    )
+
+    allowed_uids = {current_euid, 0}
+    cur_path = os.path.dirname(secure_root)
+    while True:
+        pst = os.lstat(cur_path)
+        assert not stat.S_ISLNK(pst.st_mode), f"Parent ancestor '{cur_path}' must not be a symlink"
+        assert pst.st_uid in allowed_uids, (
+            f"Parent ancestor '{cur_path}' has untrusted owner UID {pst.st_uid}"
+        )
+        assert stat.S_IMODE(pst.st_mode) & 0o022 == 0, (
+            f"Parent ancestor '{cur_path}' is group/world-writable: {oct(stat.S_IMODE(pst.st_mode))}"
+        )
+        parent = os.path.dirname(cur_path)
+        if parent == cur_path:
+            break
+        cur_path = parent
+
+    return secure_root
+
+
+@contextmanager
+def secure_test_tempdir() -> Generator[str, None, None]:
+    """Create a unique per-test temporary directory with 0700 permissions inside the secure root."""
+    secure_root = _get_secure_test_root()
+    with tempfile.TemporaryDirectory(dir=secure_root) as tmp_dir:
+        abs_dir = os.path.abspath(tmp_dir)
+        if os.name != "nt":
+            os.chmod(abs_dir, 0o700)
+        yield abs_dir
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cleanup_secure_test_root():
+    """Clean up the secure test root directory after the test session finishes."""
+    yield
+    if os.name != "nt":
+        workspace = os.environ.get("GITHUB_WORKSPACE") or os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        )
+        secure_root = os.path.abspath(os.path.join(workspace, ".provisioner-test-secrets"))
+        if os.path.exists(secure_root):
+            shutil.rmtree(secure_root, ignore_errors=True)
+
+
 def check_symlink_support() -> bool:
     """Verify whether filesystem and platform permit file and directory symlink creation."""
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with secure_test_tempdir() as td:
             src = os.path.join(td, "src")
             dst = os.path.join(td, "dst")
             with open(src, "w") as f:
@@ -231,7 +308,7 @@ def test_open_and_validate_secret_file_missing_path(capsys):
         open_and_validate_secret_file("")
     assert "Secret file path cannot be empty" in capsys.readouterr().err
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         nonexistent_path = os.path.join(abs_tmp_dir, "nonexistent.secret")
         with pytest.raises(SystemExit) as exc:
@@ -242,7 +319,7 @@ def test_open_and_validate_secret_file_missing_path(capsys):
 
 def test_open_and_validate_secret_file_directory_rejected(capsys):
     """Passing a directory instead of a regular file fails closed."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         with pytest.raises(SystemExit) as exc:
             open_and_validate_secret_file(abs_tmp_dir)
@@ -251,7 +328,7 @@ def test_open_and_validate_secret_file_directory_rejected(capsys):
 
 def test_open_and_validate_secret_file_empty_file_rejected(capsys):
     """Empty secret file (0 bytes) fails closed."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "empty.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -266,7 +343,7 @@ def test_open_and_validate_secret_file_empty_file_rejected(capsys):
 
 def test_open_and_validate_secret_file_internal_whitespace_rejected(capsys):
     """Secret containing unexpected internal whitespace or multiple line breaks fails closed."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "whitespace.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -281,7 +358,7 @@ def test_open_and_validate_secret_file_internal_whitespace_rejected(capsys):
 
 def test_open_and_validate_secret_file_multiple_newlines_rejected(capsys):
     """Secret containing multiple trailing newlines fails closed."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "double_newline.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -296,7 +373,7 @@ def test_open_and_validate_secret_file_multiple_newlines_rejected(capsys):
 
 def test_open_and_validate_secret_file_valid_0600(capsys):
     """Valid regular file with single trailing newline is read correctly."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "valid_0600.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -311,7 +388,7 @@ def test_open_and_validate_secret_file_valid_0600(capsys):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file permission bits not supported on Windows")
 def test_open_and_validate_secret_file_valid_0400():
     """Valid read-only file with mode 0400 in trusted directory is accepted on POSIX."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "valid_0400.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -325,7 +402,7 @@ def test_open_and_validate_secret_file_valid_0400():
 @pytest.mark.skipif(os.name == "nt", reason="POSIX parent directory permission enforcement requires POSIX")
 def test_open_and_validate_secret_file_group_writable_parent_rejected(capsys):
     """Group-writable parent directory is strictly rejected."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "key.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -337,14 +414,14 @@ def test_open_and_validate_secret_file_group_writable_parent_rejected(capsys):
             open_and_validate_secret_file(tmp_name)
         assert exc.value.code == 1
         err = capsys.readouterr().err
-        assert "Insecure parent directory" in err
+        assert "Insecure directory component" in err
         assert "must not be group-writable or world-writable" in err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX parent directory permission enforcement requires POSIX")
 def test_open_and_validate_secret_file_world_writable_parent_including_sticky_rejected(capsys):
     """World-writable parent directory is rejected even if sticky bit is set (e.g. /tmp)."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_name = os.path.join(abs_tmp_dir, "key.secret")
         with open(tmp_name, "w", encoding="utf-8") as f:
@@ -362,7 +439,7 @@ def test_open_and_validate_secret_file_world_writable_parent_including_sticky_re
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")
 def test_open_and_validate_secret_file_intermediate_ancestor_symlink_rejected(capsys):
     """Intermediate ancestor component replaced with a symlink is rejected before reaching secret."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         # Create hierarchy: real_ancestor/sub1/sub2/file.secret
         real_ancestor = os.path.join(abs_tmp_dir, "real_ancestor")
@@ -396,7 +473,7 @@ def test_open_and_validate_secret_file_intermediate_ancestor_symlink_rejected(ca
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")
 def test_open_and_validate_secret_file_nested_intermediate_symlink_rejected(capsys):
     """Nested intermediate directory component replaced with a symlink is rejected."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         # Hierarchy: base_dir/nested_real/leaf_dir/key.secret
         base_dir = os.path.join(abs_tmp_dir, "base_dir")
@@ -430,7 +507,7 @@ def test_open_and_validate_secret_file_nested_intermediate_symlink_rejected(caps
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")
 def test_open_and_validate_secret_file_symlink_parent_rejected(capsys):
     """Immediate parent directory symlink is rejected via O_NOFOLLOW / lstat check."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         real_dir = os.path.join(abs_tmp_dir, "real_dir")
         os.mkdir(real_dir)
@@ -456,7 +533,7 @@ def test_open_and_validate_secret_file_symlink_parent_rejected(capsys):
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")
 def test_open_and_validate_secret_file_symlink_secret_rejected(capsys):
     """Symlink secret file is rejected relative to parent descriptor via dir_fd O_NOFOLLOW."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         if os.name != "nt":
             os.chmod(abs_tmp_dir, 0o700)
@@ -479,7 +556,7 @@ def test_open_and_validate_secret_file_symlink_secret_rejected(capsys):
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")
 def test_open_and_validate_secret_file_simulated_symlink_race(capsys):
     """Simulate a TOCTOU race where a benign file is replaced with a symlink before openat()."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         if os.name != "nt":
             os.chmod(abs_tmp_dir, 0o700)
@@ -506,24 +583,44 @@ def test_open_and_validate_secret_file_simulated_symlink_race(capsys):
 
 def test_open_and_validate_secret_file_component_traversal_race_simulation(monkeypatch, capsys):
     """Simulate a race where an intermediate directory is replaced with a symlink during traversal."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
-        sub = os.path.join(abs_tmp_dir, "race_sub", "keys")
+        race_sub = os.path.join(abs_tmp_dir, "race_sub")
+        sub = os.path.join(race_sub, "keys")
         os.makedirs(sub, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(race_sub, 0o700)
+            os.chmod(sub, 0o700)
         key_file = os.path.join(sub, "key.secret")
         with open(key_file, "w", encoding="utf-8") as f:
             f.write(SAMPLE_SECRET_B64 + "\n")
+        if os.name != "nt":
+            os.chmod(key_file, 0o600)
 
         if os.name != "nt":
             original_os_open = os.open
+            original_supports_dir_fd = os.supports_dir_fd
+
             def mock_open(path, flags, *args, **kwargs):
-                if path == "race_sub":
+                if path == "race_sub" and (flags & getattr(os, "O_NOFOLLOW", 0)):
                     import errno
                     raise OSError(getattr(errno, "ELOOP", 40), "Too many levels of symbolic links")
                 return original_os_open(path, flags, *args, **kwargs)
+
             monkeypatch.setattr(os, "open", mock_open)
+            monkeypatch.setattr(os, "supports_dir_fd", set(original_supports_dir_fd) | {mock_open})
+            try:
+                with pytest.raises(SystemExit) as exc:
+                    open_and_validate_secret_file(key_file)
+                assert exc.value.code == 1
+                err = capsys.readouterr().err
+                assert "Symlink" in err
+            finally:
+                monkeypatch.setattr(os, "open", original_os_open)
+                monkeypatch.setattr(os, "supports_dir_fd", original_supports_dir_fd)
         else:
             original_lstat = os.lstat
+
             def mock_lstat(path, *args, **kwargs):
                 st = original_lstat(path, *args, **kwargs)
                 if "race_sub" in path:
@@ -532,19 +629,19 @@ def test_open_and_validate_secret_file_component_traversal_race_simulation(monke
                         st_reparse_tag = 0xA000000C
                     return MockStat()
                 return st
-            monkeypatch.setattr(os, "lstat", mock_lstat)
 
-        with pytest.raises(SystemExit) as exc:
-            open_and_validate_secret_file(key_file)
-        assert exc.value.code == 1
-        err = capsys.readouterr().err
-        assert "Symlink" in err
+            monkeypatch.setattr(os, "lstat", mock_lstat)
+            with pytest.raises(SystemExit) as exc:
+                open_and_validate_secret_file(key_file)
+            assert exc.value.code == 1
+            err = capsys.readouterr().err
+            assert "Symlink" in err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ownership enforcement requires POSIX")
 def test_open_and_validate_secret_file_wrong_directory_ownership_rejected(monkeypatch, capsys):
     """Parent directory not owned by effective process user or root fails closed."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         os.chmod(abs_tmp_dir, 0o700)
         tmp_name = os.path.join(abs_tmp_dir, "key.secret")
@@ -559,7 +656,7 @@ def test_open_and_validate_secret_file_wrong_directory_ownership_rejected(monkey
             open_and_validate_secret_file(tmp_name)
         assert exc.value.code == 1
         err = capsys.readouterr().err
-        assert "Insecure parent directory" in err
+        assert "Insecure directory component" in err
         assert "Must be owned by process user (88888) or root (0)" in err
 
 
@@ -567,7 +664,7 @@ def test_open_and_validate_secret_file_wrong_directory_ownership_rejected(monkey
 def test_open_and_validate_secret_file_rejection_of_0700_and_0500(capsys):
     """Owner-executable permissions (0700, 0500) are strictly rejected on POSIX."""
     for bad_mode in (0o700, 0o500):
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        with secure_test_tempdir() as tmp_dir:
             abs_tmp_dir = os.path.abspath(tmp_dir)
             os.chmod(abs_tmp_dir, 0o700)
             tmp_name = os.path.join(abs_tmp_dir, "bad_exec.secret")
@@ -587,7 +684,7 @@ def test_open_and_validate_secret_file_rejection_of_0700_and_0500(capsys):
 def test_open_and_validate_secret_file_rejection_of_group_and_world_permissions(capsys):
     """Group-readable or world-readable files (0644, 0660, 0640) are strictly rejected."""
     for bad_mode in (0o644, 0o660, 0o640, 0o604, 0o666):
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        with secure_test_tempdir() as tmp_dir:
             abs_tmp_dir = os.path.abspath(tmp_dir)
             os.chmod(abs_tmp_dir, 0o700)
             tmp_name = os.path.join(abs_tmp_dir, "bad_perm.secret")
@@ -605,7 +702,7 @@ def test_open_and_validate_secret_file_rejection_of_group_and_world_permissions(
 @pytest.mark.skipif(os.name == "nt", reason="FIFO special files require POSIX")
 def test_open_and_validate_secret_file_special_fifo_rejected_without_blocking(capsys):
     """Special FIFO file is rejected without blocking indefinitely due to O_NONBLOCK."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         os.chmod(abs_tmp_dir, 0o700)
         fifo_path = os.path.join(abs_tmp_dir, "test.fifo")
@@ -621,7 +718,7 @@ def test_open_and_validate_secret_file_special_fifo_rejected_without_blocking(ca
 
 def test_open_and_validate_secret_file_descriptors_closed_after_failure():
     """Verify descriptors are cleanly closed on failure without leaking handles."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         nonexistent = os.path.join(abs_tmp_dir, "nonexistent.key")
         for _ in range(50):
@@ -631,7 +728,7 @@ def test_open_and_validate_secret_file_descriptors_closed_after_failure():
 
 def test_open_and_validate_secret_file_descriptor_cleanup_after_intermediate_component_failure():
     """Verify descriptor cleanup following intermediate component failures without leaking handles."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         bad_path = os.path.join(abs_tmp_dir, "nonexistent_parent", "sub", "secret.key")
         for _ in range(50):
@@ -699,7 +796,7 @@ def test_main_cli_execution_success_and_zero_leakage(monkeypatch, capsys):
     """Main CLI entrypoint runs end-to-end and leaks zero secrets to stdout/stderr."""
     test_kid = "cli-test-" + os.urandom(6).hex()
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with secure_test_tempdir() as tmp_dir:
         abs_tmp_dir = os.path.abspath(tmp_dir)
         tmp_secret_file = os.path.join(abs_tmp_dir, "cli_test.secret")
         with open(tmp_secret_file, "w", encoding="utf-8") as f:
