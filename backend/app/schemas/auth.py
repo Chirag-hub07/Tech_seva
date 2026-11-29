@@ -67,6 +67,25 @@ class PatientAccessAssignmentRequest(BaseModel):
     )
 
 
+class PatientAssignmentCreateRequest(BaseModel):
+    """Request payload for creating a clinician-patient assignment."""
+
+    clinician_id: str = Field(..., description="Target clinician user UUID")
+    patient_id: int = Field(..., description="Target patient ID")
+
+
+class PatientAssignmentResponse(BaseModel):
+    """Authoritative response representing a clinician-patient assignment."""
+
+    id: int = Field(..., description="Assignment unique identifier")
+    clinician_id: str = Field(..., description="Clinician UUID")
+    patient_id: int = Field(..., description="Patient ID")
+    assigned_at: datetime = Field(..., description="Timestamp of assignment")
+    assigned_by: str = Field(..., description="Administrator UUID who created the assignment")
+    revoked_at: Optional[datetime] = Field(None, description="Timestamp of revocation if revoked")
+    revoked_by: Optional[str] = Field(None, description="Administrator UUID who revoked the assignment")
+
+
 class AuthMeResponse(BaseModel):
     """User profile and active permissions response for /auth/me."""
 

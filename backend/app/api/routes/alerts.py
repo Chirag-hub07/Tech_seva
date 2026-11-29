@@ -1,16 +1,21 @@
 """API endpoints for Clinical Alert resources with RBAC enforcement."""
 
+from datetime import datetime, timezone
+import logging
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from backend.app.api.routes.patients import get_patient_or_404
-from backend.app.core.auth import get_current_user, require_role, verify_patient_access
+from backend.app.core.actor_claims import issue_actor_claim, set_transaction_actor_claim
+from backend.app.core.auth import get_current_user, require_authoritative_user, require_role, verify_patient_access
 from backend.app.database import get_db
-from backend.app.models import Alert
+from backend.app.models import Alert, ClinicianPatientAssignment
 from backend.app.schemas.alert import AlertListResponse, AlertResponse, AlertStatus
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
+
+logger = logging.getLogger("backend.app.alerts")
 
 router = APIRouter(tags=["Alerts"])
 
@@ -68,23 +73,96 @@ def get_patient_alerts(
 
 @router.patch(
     "/alerts/{alert_id}/acknowledge",
-    status_code=status.HTTP_501_NOT_IMPLEMENTED,
-    summary="Acknowledge Alert (Gated)",
-    description=(
-        "Acknowledge a pending clinical alert. Gated write operation: per Phase 3A constraints, "
-        "database writes remain strictly disabled until authorization tests pass."
-    ),
+    response_model=AlertResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Acknowledge Alert",
+    description="Acknowledge a pending clinical alert using database-enforced actor claims.",
 )
 def acknowledge_alert(
     alert_id: int,
+    request: Request,
     current_user: AuthenticatedUser = Depends(require_role(UserRole.CLINICIAN)),
     db: Session = Depends(get_db),
-):
-    """Gated alert acknowledgment endpoint with role enforcement."""
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail={
-            "code": "WRITES_DISABLED",
-            "message": "Alert acknowledgment write operations remain disabled per Phase 3A immutability constraints until authorization tests pass.",
-        },
+) -> AlertResponse:
+    """Acknowledge a pending clinical alert via database-enforced actor claims."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection is not available.",
+        )
+
+    # Administrators MUST NOT acknowledge alerts
+    if current_user.role != UserRole.CLINICIAN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only assigned clinicians are authorized to acknowledge alerts.",
+        )
+
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")[:256] if request.headers.get("user-agent") else None
+
+    # Issue short-lived actor claim bound to this specific alert and clinician
+    token = issue_actor_claim(
+        actor_id=current_user.id,
+        role="clinician",
+        action="ACKNOWLEDGE_ALERT",
+        res_type="ALERT",
+        res_id=str(alert_id),
     )
+
+    if db.bind and db.bind.dialect.name == "postgresql":
+        set_transaction_actor_claim(db, token)
+        try:
+            query = text("""
+                SELECT id, patient_id, prediction_id, alert_level, status,
+                       deduplication_key, acknowledged_at, resolved_at, created_at
+                FROM public.acknowledge_alert(:alert_id, :ip, :ua)
+            """)
+            row = db.execute(
+                query,
+                {"alert_id": alert_id, "ip": client_ip, "ua": user_agent},
+            ).fetchone()
+            db.commit()
+            return AlertResponse(
+                id=row.id,
+                patient_id=row.patient_id,
+                prediction_id=row.prediction_id,
+                alert_level=row.alert_level,
+                status=row.status,
+                message=f"Alert {row.id} for patient {row.patient_id} ({row.alert_level})",
+                deduplication_key=row.deduplication_key,
+                acknowledged_at=row.acknowledged_at,
+                resolved_at=row.resolved_at,
+                created_at=row.created_at,
+            )
+        except Exception as exc:
+            db.rollback()
+            err_msg = str(exc)
+            if "ALERT_NOT_FOUND" in err_msg:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Alert with ID {alert_id} not found.")
+            elif "ALERT_NOT_PENDING" in err_msg:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Alert is not in pending status.")
+            elif "UNAUTHORIZED_CLINICIAN_ASSIGNMENT" in err_msg or "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Clinician does not hold active assignment to patient.")
+            else:
+                logger.error(f"Failed to acknowledge alert {alert_id}: {exc}")
+                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to acknowledge alert.")
+    else:
+        # Fallback for SQLite in-memory test environments
+        alert = db.query(Alert).filter(Alert.id == alert_id).first()
+        if not alert:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Alert with ID {alert_id} not found.")
+        if alert.status != "pending":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Alert is not in pending status.")
+        # Check active assignment in SQLite
+        assignment = db.query(ClinicianPatientAssignment).filter(
+            ClinicianPatientAssignment.clinician_id == current_user.id,
+            ClinicianPatientAssignment.patient_id == alert.patient_id,
+            ClinicianPatientAssignment.revoked_at.is_(None),
+        ).first()
+        if not assignment:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Clinician is not actively assigned to this patient.")
+        alert.status = "acknowledged"
+        alert.acknowledged_at = datetime.now(timezone.utc)
+        db.commit()
+        return AlertResponse.model_validate(alert)

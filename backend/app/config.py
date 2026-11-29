@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from typing import List, Optional, Union
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -75,6 +75,64 @@ class Settings(BaseSettings):
         default=3600,
         description="Maximum allowed token lifespan in seconds (exp - iat)",
     )
+
+    # Phase 3C Database Actor Claims & Write-Path Hardening
+    ACTOR_CLAIM_SECRET_KEY: Optional[str] = Field(
+        default=None,
+        description="Shared secret key for HMAC-SHA256 database actor claims (min 32 bytes). In production, MUST be set via environment variable.",
+    )
+    ACTOR_CLAIM_ACTIVE_KID: str = Field(
+        default="2026-v1",
+        description="Active signing key identifier matching auth_internal.signing_keys.kid",
+    )
+    ACTOR_CLAIM_LIFETIME_SECONDS: int = Field(
+        default=30,
+        description="Actor claim lifetime in seconds (short-lived, 5s to 300s)",
+    )
+    ACTOR_CLAIM_ISSUER: str = Field(
+        default="exacerbalert-backend",
+        description="Expected actor claim issuer",
+    )
+    ACTOR_CLAIM_AUDIENCE: str = Field(
+        default="exacerbalert-postgres",
+        description="Expected actor claim audience",
+    )
+    ACTOR_CLAIM_ENABLED: bool = Field(
+        default=True,
+        description="Enforce database actor claims on write operations",
+    )
+
+    @model_validator(mode="after")
+    def validate_actor_claim_configuration(self) -> "Settings":
+        """Validate HMAC-SHA256 actor claim configuration and enforce fail-closed security."""
+        if self.ACTOR_CLAIM_ENABLED:
+            secret = self.ACTOR_CLAIM_SECRET_KEY
+            # If secret is unset, allow safe ephemeral test secret ONLY in testing/development environments
+            if not secret:
+                if self.ENVIRONMENT in ("testing", "test", "development"):
+                    secret = "phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert"
+                    object.__setattr__(self, "ACTOR_CLAIM_SECRET_KEY", secret)
+                else:
+                    raise ValueError(
+                        "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY must be configured via environment variable when ACTOR_CLAIM_ENABLED is true."
+                    )
+
+            if len(secret.encode("utf-8")) < 32:
+                raise ValueError(
+                    f"CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY must be at least 32 bytes (256 bits), got {len(secret.encode('utf-8'))} bytes."
+                )
+
+            if not self.ACTOR_CLAIM_ACTIVE_KID or not self.ACTOR_CLAIM_ACTIVE_KID.strip():
+                raise ValueError(
+                    "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_ACTIVE_KID must be a non-empty string."
+                )
+
+            if not (5 <= self.ACTOR_CLAIM_LIFETIME_SECONDS <= 300):
+                raise ValueError(
+                    f"ACTOR_CLAIM_LIFETIME_SECONDS must be between 5 and 300 seconds, got {self.ACTOR_CLAIM_LIFETIME_SECONDS}."
+                )
+
+        return self
 
     @property
     def effective_jwks_url(self) -> str:
