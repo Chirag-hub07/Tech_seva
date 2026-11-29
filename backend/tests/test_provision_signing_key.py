@@ -466,7 +466,11 @@ def test_open_and_validate_secret_file_intermediate_ancestor_symlink_rejected(ca
             open_and_validate_secret_file(traversed_path)
         assert exc.value.code == 1
         err = capsys.readouterr().err
-        assert "Symlink" in err
+        assert (
+            "Symlink detected" in err
+            or "Symlink or non-directory component rejected" in err
+            or "Symlink or reparse point detected" in err
+        )
         assert "sym_ancestor" in err
 
 
@@ -500,7 +504,11 @@ def test_open_and_validate_secret_file_nested_intermediate_symlink_rejected(caps
             open_and_validate_secret_file(traversed_path)
         assert exc.value.code == 1
         err = capsys.readouterr().err
-        assert "Symlink" in err
+        assert (
+            "Symlink detected" in err
+            or "Symlink or non-directory component rejected" in err
+            or "Symlink or reparse point detected" in err
+        )
         assert "nested_sym" in err
 
 
@@ -527,7 +535,35 @@ def test_open_and_validate_secret_file_symlink_parent_rejected(capsys):
             open_and_validate_secret_file(tmp_name)
         assert exc.value.code == 1
         err = capsys.readouterr().err
-        assert "Symlink" in err
+        assert (
+            "Symlink detected" in err
+            or "Symlink or non-directory component rejected" in err
+            or "Symlink or reparse point detected" in err
+        )
+        assert "symlink_dir" in err
+
+
+def test_open_and_validate_secret_file_ordinary_non_directory_component_rejected(capsys):
+    """Ordinary regular file used as an intermediate directory component is rejected fail-closed."""
+    with secure_test_tempdir() as tmp_dir:
+        abs_tmp_dir = os.path.abspath(tmp_dir)
+        not_a_dir = os.path.join(abs_tmp_dir, "not_a_dir")
+        with open(not_a_dir, "w", encoding="utf-8") as f:
+            f.write("regular file, not a directory\n")
+        if os.name != "nt":
+            os.chmod(not_a_dir, 0o600)
+
+        bad_path = os.path.join(not_a_dir, "key.secret")
+        with pytest.raises(SystemExit) as exc:
+            open_and_validate_secret_file(bad_path)
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "not_a_dir" in err
+        if os.name != "nt":
+            assert "Symlink or non-directory component rejected" in err
+            assert "Symlink detected" not in err
+        else:
+            assert "is not a directory" in err
 
 
 @pytest.mark.skipif(not SYMLINKS_SUPPORTED, reason="Environment does not support symlink creation")

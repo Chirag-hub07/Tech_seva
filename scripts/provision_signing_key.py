@@ -161,6 +161,11 @@ def open_and_validate_secret_file(file_path: str) -> str:
                             f"Symlink detected in directory component '{comp}' of path '{file_path}'. "
                             "Symbolic links in directory components are strictly forbidden."
                         )
+                    if err.errno == getattr(errno, "ENOTDIR", 20):
+                        fail_closed(
+                            f"Symlink or non-directory component rejected for '{comp}' in '{file_path}'. "
+                            "Every directory component must be an actual directory, not a symlink or file."
+                        )
                     fail_closed(f"Cannot access directory component '{comp}' in '{file_path}': {err.strerror}")
 
                 # Safely close previous directory descriptor before advancing
