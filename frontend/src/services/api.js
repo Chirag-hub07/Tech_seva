@@ -68,16 +68,34 @@ async function request(path, options = {}) {
 
   if (response.status === 403) {
     let forbiddenMessage = 'Access denied. You do not have permission to view or modify this resource.'
+    let forbiddenCode = null
     try {
       const errPayload = await response.json()
+      forbiddenCode = errPayload?.error?.code || errPayload?.detail?.code || null
       if (errPayload?.error?.message) {
         forbiddenMessage = errPayload.error.message
+      } else if (errPayload?.detail?.message) {
+        forbiddenMessage = errPayload.detail.message
       }
     } catch {
       // Non-JSON
     }
+    const forceReauthCodes = new Set([
+      'ROLE_CHANGED',
+      'ROLE_DEMOTED',
+      'ACCOUNT_BANNED',
+      'FORBIDDEN_UNASSIGNED_ROLE',
+    ])
+    if (forbiddenCode && forceReauthCodes.has(forbiddenCode) && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('auth:expired', {
+          detail: { code: forbiddenCode, message: forbiddenMessage },
+        })
+      )
+    }
     const err = new Error(forbiddenMessage)
     err.status = 403
+    err.code = forbiddenCode
     throw err
   }
 

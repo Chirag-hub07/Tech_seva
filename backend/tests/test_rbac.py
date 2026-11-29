@@ -775,3 +775,285 @@ def test_unassigned_nonexistent_patient_denies_with_403_preventing_enumeration(
     assert r_assigned.status_code == status.HTTP_404_NOT_FOUND
     assert f"Patient with ID {non_existent_pid} not found" in r_assigned.json()["error"]["message"]
 
+
+def test_missing_account_record_rejected_with_401(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """User with a valid JWT but no row in auth.users is rejected with 401 ACCOUNT_NOT_FOUND."""
+    missing_user_id = "550e8400-e29b-41d4-a716-446655449999"
+    token = make_jwt(
+        sub=missing_user_id,
+        email="missing@exacerbalert.org",
+        role="clinician",
+        patient_ids=["1"],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_401_UNAUTHORIZED
+    assert r_me.json()["error"]["code"] == "ACCOUNT_NOT_FOUND"
+
+    r_patients = raw_client.get("/api/v1/patients", headers=auth_header)
+    assert r_patients.status_code == status.HTTP_401_UNAUTHORIZED
+    assert r_patients.json()["error"]["code"] == "ACCOUNT_NOT_FOUND"
+
+
+def test_database_status_lookup_failure_fails_closed_503(
+    raw_client: TestClient,
+    clinician_token: str,
+    monkeypatch,
+):
+    """Database status lookup failure fails closed with 503 AUTH_STATUS_UNAVAILABLE."""
+    from backend.app.core import auth as auth_module
+
+    def _raise_status_error(_user_id: str, _db: Session):
+        raise auth_module.AuthoritativeStatusError("simulated database failure")
+
+    monkeypatch.setattr(auth_module, "get_authoritative_user_status", _raise_status_error)
+    auth_header = {"Authorization": f"Bearer {clinician_token}"}
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert r_me.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+    r_patients = raw_client.get("/api/v1/patients", headers=auth_header)
+    assert r_patients.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert r_patients.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+
+def test_clinician_demoted_to_administrator_rejected_on_clinical_and_reflected_in_me(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """Clinician changed to administrator in DB is rejected on clinical routes even with older clinician JWT."""
+    from sqlalchemy import text
+
+    clinician_id = "550e8400-e29b-41d4-a716-446655440001"
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician@exacerbalert.org",
+        role="clinician",
+        patient_ids=["1"],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    # Change authoritative DB role to administrator
+    mock_db_session.execute(
+        text(
+            "UPDATE auth.users SET raw_app_meta_data = :meta WHERE id = :uid"
+        ),
+        {"meta": '{"role": "administrator"}', "uid": clinician_id},
+    )
+    mock_db_session.commit()
+
+    # Clinical endpoint only allows clinician in this test? Wait: patients allows clinician OR administrator;
+    # PATCH /alerts/{id}/acknowledge is clinician-only!
+    r_ack = raw_client.patch("/api/v1/alerts/1/acknowledge", headers=auth_header)
+    assert r_ack.status_code == status.HTTP_403_FORBIDDEN
+    assert r_ack.json()["error"]["code"] == "ROLE_CHANGED"
+
+    # /auth/me reflects authoritative administrator role
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_200_OK
+    me_data = r_me.json()
+    assert me_data["role"] == "administrator"
+    assert "clinical:acknowledge_alerts" not in me_data["permissions"]
+    assert "admin:manage_users" in me_data["permissions"]
+
+
+def test_administrator_demoted_to_clinician_rejected_on_admin_and_reflected_in_me(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """Administrator demoted to clinician in DB is rejected on admin routes even with older admin JWT."""
+    from sqlalchemy import text
+
+    admin_id = "550e8400-e29b-41d4-a716-446655440002"
+    token = make_jwt(
+        sub=admin_id,
+        email="admin@exacerbalert.org",
+        role="administrator",
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    mock_db_session.execute(
+        text(
+            "UPDATE auth.users SET raw_app_meta_data = :meta WHERE id = :uid"
+        ),
+        {"meta": '{"role": "clinician"}', "uid": admin_id},
+    )
+    mock_db_session.commit()
+
+    r_admin = raw_client.get("/api/v1/admin/users", headers=auth_header)
+    assert r_admin.status_code == status.HTTP_403_FORBIDDEN
+    assert r_admin.json()["error"]["code"] == "ROLE_DEMOTED"
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_200_OK
+    me_data = r_me.json()
+    assert me_data["role"] == "clinician"
+    assert "admin:manage_users" not in me_data["permissions"]
+
+
+def test_auth_me_reflects_active_and_revoked_assignments_immediately(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """/api/v1/auth/me reflects newly added and revoked assignments immediately without re-issuing JWT."""
+    from datetime import datetime, timezone
+    from backend.app.models import ClinicianPatientAssignment
+
+    clinician_id = "550e8400-e29b-41d4-a716-446655440023"
+    admin_id = "550e8400-e29b-41d4-a716-446655440002"
+
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician.me.assign@exacerbalert.org",
+        role="clinician",
+        patient_ids=[],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    # Initially no assignments
+    r0 = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r0.status_code == status.HTTP_200_OK
+    assert r0.json()["patient_ids"] == []
+
+    # Add active assignment for patient 1
+    assignment = ClinicianPatientAssignment(
+        clinician_id=clinician_id,
+        patient_id=1,
+        assigned_by=admin_id,
+    )
+    mock_db_session.add(assignment)
+    mock_db_session.commit()
+
+    r1 = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r1.status_code == status.HTTP_200_OK
+    assert r1.json()["patient_ids"] == ["1"]
+
+    # Revoke assignment
+    assignment.revoked_at = datetime.now(timezone.utc)
+    assignment.revoked_by = admin_id
+    mock_db_session.commit()
+
+    r2 = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r2.status_code == status.HTTP_200_OK
+    assert r2.json()["patient_ids"] == []
+
+
+def test_user_metadata_patient_ids_ignored_by_auth_me_and_patients(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """user_metadata.patient_ids in JWT cannot grant access in /auth/me or /patients."""
+    clinician_id = "550e8400-e29b-41d4-a716-446655440020"
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician.meta@exacerbalert.org",
+        role="clinician",
+        patient_ids=["1", "2"],
+        user_metadata={"role": "administrator", "patient_ids": ["1", "2"]},
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_200_OK
+    assert r_me.json()["role"] == "clinician"
+    assert r_me.json()["patient_ids"] == []
+
+    r_p1 = raw_client.get("/api/v1/patients/1", headers=auth_header)
+    assert r_p1.status_code == status.HTTP_403_FORBIDDEN
+    assert r_p1.json()["error"]["code"] == "FORBIDDEN_PATIENT_ACCESS"
+
+
+def test_expired_ban_allowed(
+    raw_client: TestClient,
+    mock_db_session: Session,
+):
+    """Account with an expired banned_until timestamp is permitted."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import text
+
+    clinician_id = "550e8400-e29b-41d4-a716-446655440001"
+    past_ban = datetime.now(timezone.utc) - timedelta(hours=2)
+    mock_db_session.execute(
+        text("UPDATE auth.users SET banned_until = :ban WHERE id = :uid"),
+        {"ban": past_ban.isoformat(), "uid": clinician_id},
+    )
+    mock_db_session.commit()
+
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician@exacerbalert.org",
+        role="clinician",
+        patient_ids=[],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_200_OK
+    assert r_me.json()["id"] == clinician_id
+
+    r_patients = raw_client.get("/api/v1/patients", headers=auth_header)
+    assert r_patients.status_code == status.HTTP_200_OK
+
+
+def test_unavailable_db_session_fails_closed_in_non_testing_runtime(
+    clinician_token: str,
+    monkeypatch,
+):
+    """When DB session is None in development or production, clinical & /auth/me fail closed with 503."""
+    from backend.app.main import app
+    from backend.app.database import get_db
+    from backend.app.core import auth as auth_module
+
+    def _null_db():
+        yield None
+
+    app.dependency_overrides[get_db] = _null_db
+    auth_header = {"Authorization": f"Bearer {clinician_token}"}
+    try:
+        with TestClient(app) as c:
+            for env_name in ("development", "production"):
+                monkeypatch.setattr(auth_module.settings, "ENVIRONMENT", env_name)
+                r_me = c.get("/api/v1/auth/me", headers=auth_header)
+                assert r_me.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+                assert r_me.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+
+                r_patients = c.get("/api/v1/patients", headers=auth_header)
+                assert r_patients.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+                assert r_patients.json()["error"]["code"] == "AUTH_STATUS_UNAVAILABLE"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_assignment_lookup_failure_never_falls_back_to_jwt_claims(
+    raw_client: TestClient,
+    mock_db_session: Session,
+    monkeypatch,
+):
+    """If assignment lookup fails in DB, /auth/me and /patients/1 never fall back to JWT patient_ids."""
+    clinician_id = "550e8400-e29b-41d4-a716-446655440020"
+    token = make_jwt(
+        sub=clinician_id,
+        email="clinician.dbfail@exacerbalert.org",
+        role="clinician",
+        patient_ids=["1", "2"],
+    )
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    # Simulate broken clinician_patient_assignments table in SQLite
+    from sqlalchemy import text
+    mock_db_session.execute(text("DROP TABLE IF EXISTS clinician_patient_assignments"))
+    mock_db_session.commit()
+
+    r_me = raw_client.get("/api/v1/auth/me", headers=auth_header)
+    assert r_me.status_code == status.HTTP_200_OK
+    assert r_me.json()["patient_ids"] == []
+
+    r_p1 = raw_client.get("/api/v1/patients/1", headers=auth_header)
+    assert r_p1.status_code == status.HTTP_403_FORBIDDEN
+    assert r_p1.json()["error"]["code"] == "FORBIDDEN_PATIENT_ACCESS"
+

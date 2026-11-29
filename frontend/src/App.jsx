@@ -13,7 +13,7 @@ import Predictions from './pages/Predictions'
 import SensorMonitoring from './pages/SensorMonitoring'
 import { getPatients, isDemoMode } from './services/api'
 
-function AppContent() {
+export function AppContent() {
   const { user, isAuthenticated, role, loading, signOut } = useAuth()
   const location = useLocation()
 
@@ -77,8 +77,13 @@ function AppContent() {
     )
   }
 
-  if (!isAuthenticated && location.pathname !== '/login') {
-    return <Login />
+  if (!isAuthenticated) {
+    return (
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    )
   }
 
   const shared = {

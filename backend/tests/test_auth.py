@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from backend.app.config import settings
 from backend.app.core.auth import jwt_verifier
+from backend.app.database import get_db
+from backend.app.main import app
 from backend.tests.conftest import (
     ROGUE_PRIVATE_KEY,
     TEST_KID,
@@ -143,7 +145,7 @@ def test_role_in_client_user_metadata_is_ignored(raw_client: TestClient):
     assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_key_rotation_support(raw_client: TestClient):
+def test_key_rotation_support(raw_client: TestClient, mock_db_session):
     """Verify dynamic key rotation: verifier resolves newly rotated keys by kid."""
     rotated_private_key = ec.generate_private_key(ec.SECP256R1())
     rotated_public_key = rotated_private_key.public_key()
@@ -158,12 +160,16 @@ def test_key_rotation_support(raw_client: TestClient):
         role="clinician",
         patient_ids=["1"],
     )
-    response = raw_client.get(
-        "/api/v1/auth/me",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert response.status_code == status.HTTP_200_OK
-    assert response.json()["role"] == "clinician"
+    app.dependency_overrides[get_db] = lambda: mock_db_session
+    try:
+        response = raw_client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["role"] == "clinician"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_direct_token_endpoint_disabled_in_production(raw_client: TestClient, monkeypatch: pytest.MonkeyPatch):
@@ -189,18 +195,22 @@ def test_demo_secret_token_rejected_by_live_endpoints(raw_client: TestClient):
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
 
-def test_token_within_max_jwt_lifetime_accepted(raw_client: TestClient):
+def test_token_within_max_jwt_lifetime_accepted(raw_client: TestClient, mock_db_session):
     """Verify token with lifespan <= MAX_JWT_LIFETIME_SECONDS is cryptographically accepted."""
     token = make_jwt(
         sub="550e8400-e29b-41d4-a716-446655440001",
         role="clinician",
         expires_in_seconds=settings.MAX_JWT_LIFETIME_SECONDS,
     )
-    response = raw_client.get(
-        "/api/v1/auth/me",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert response.status_code == status.HTTP_200_OK
+    app.dependency_overrides[get_db] = lambda: mock_db_session
+    try:
+        response = raw_client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == status.HTTP_200_OK
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_token_exceeding_max_jwt_lifetime_rejected(raw_client: TestClient):

@@ -91,7 +91,18 @@ def mock_db_session() -> Generator[Session, None, None]:
         """))
         conn.execute(text("""
             INSERT OR REPLACE INTO auth.users (id, email, raw_app_meta_data)
-            VALUES ('550e8400-e29b-41d4-a716-446655440002', 'admin@exacerbalert.org', '{"role": "administrator"}');
+            VALUES
+                ('550e8400-e29b-41d4-a716-446655440001', 'clinician@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440002', 'admin@exacerbalert.org', '{"role": "administrator"}'),
+                ('550e8400-e29b-41d4-a716-446655440003', 'admin2@exacerbalert.org', '{"role": "administrator"}'),
+                ('550e8400-e29b-41d4-a716-446655440009', 'clinician9@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440010', 'clinician10@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440020', 'clinician20@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440021', 'clinician21@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440022', 'clinician22@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440023', 'clinician23@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440050', 'clinician50@exacerbalert.org', '{"role": "clinician"}'),
+                ('550e8400-e29b-41d4-a716-446655440060', 'clinician60@exacerbalert.org', '{"role": "clinician"}');
         """))
         conn.commit()
     Base.metadata.create_all(bind=engine)

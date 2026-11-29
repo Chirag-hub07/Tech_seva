@@ -6,10 +6,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.api.routes.patients import get_patient_or_404
-from backend.app.core.auth import get_current_user, verify_patient_access
+from backend.app.core.auth import require_authoritative_user, verify_patient_access
 from backend.app.database import get_db
 from backend.app.models import Prediction
-from backend.app.schemas.auth import AuthenticatedUser
+from backend.app.schemas.auth import AuthenticatedUser, UserRole
 from backend.app.schemas.prediction import PredictionHistoryResponse, PredictionResponse
 
 router = APIRouter(prefix="/patients", tags=["Predictions"])
@@ -28,7 +28,9 @@ router = APIRouter(prefix="/patients", tags=["Predictions"])
 )
 def get_latest_prediction(
     patient_id: int,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
     db: Session = Depends(get_db),
 ) -> Optional[PredictionResponse]:
     """Retrieve the newest risk prediction for the patient."""
@@ -70,7 +72,9 @@ def get_prediction_history(
     patient_id: int,
     limit: int = Query(50, ge=1, le=200, description="Page limit"),
     offset: int = Query(0, ge=0, description="Page offset"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
     db: Session = Depends(get_db),
 ) -> PredictionHistoryResponse:
     """Retrieve prediction history for a patient."""

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.api.routes.patients import get_patient_or_404
 from backend.app.core.actor_claims import issue_actor_claim, set_transaction_actor_claim
-from backend.app.core.auth import get_current_user, require_authoritative_user, require_role, verify_patient_access
+from backend.app.core.auth import require_authoritative_user, verify_patient_access
 from backend.app.database import get_db
 from backend.app.models import Alert, ClinicianPatientAssignment
 from backend.app.schemas.alert import AlertListResponse, AlertResponse, AlertStatus
@@ -36,7 +36,9 @@ def get_patient_alerts(
     status_filter: Optional[AlertStatus] = Query(None, alias="status", description="Filter by status: pending, acknowledged, resolved"),
     limit: int = Query(100, ge=1, le=500, description="Page limit"),
     offset: int = Query(0, ge=0, description="Page offset"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
     db: Session = Depends(get_db),
 ) -> AlertListResponse:
     """Retrieve alerts for an existing patient with patient access check."""
@@ -81,7 +83,7 @@ def get_patient_alerts(
 def acknowledge_alert(
     alert_id: int,
     request: Request,
-    current_user: AuthenticatedUser = Depends(require_role(UserRole.CLINICIAN)),
+    current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.CLINICIAN)),
     db: Session = Depends(get_db),
 ) -> AlertResponse:
     """Acknowledge a pending clinical alert via database-enforced actor claims."""

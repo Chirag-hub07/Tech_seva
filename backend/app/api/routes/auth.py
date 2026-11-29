@@ -3,9 +3,15 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from backend.app.config import settings
-from backend.app.core.auth import create_dev_token, get_current_user
+from backend.app.core.auth import (
+    create_dev_token,
+    get_active_patient_assignments,
+    require_authoritative_user,
+)
+from backend.app.database import get_db
 from backend.app.schemas.auth import AuthenticatedUser, AuthMeResponse, UserRole
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -111,16 +117,32 @@ def issue_token(payload: TokenRequest) -> TokenResponse:
     response_model=AuthMeResponse,
     status_code=status.HTTP_200_OK,
     summary="Get current authenticated user",
-    description="Returns verified user identity, role, assigned patients, and calculated permissions.",
+    description="Returns verified user identity, authoritative role, active assigned patients, and calculated permissions.",
 )
 def get_me(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
+    db: Optional[Session] = Depends(get_db),
 ) -> AuthMeResponse:
-    """Return active authenticated user context."""
-    return AuthMeResponse(
+    """Return active authenticated user context backed by authoritative DB status and assignments."""
+    if db is not None:
+        active_pids = [str(pid) for pid in get_active_patient_assignments(current_user.id, db)]
+    else:
+        active_pids = []
+
+    authoritative_user = AuthenticatedUser(
         id=current_user.id,
         email=current_user.email,
         role=current_user.role,
-        patient_ids=current_user.patient_ids,
-        permissions=compute_permissions(current_user),
+        patient_ids=active_pids,
+        app_metadata=current_user.app_metadata,
+    )
+
+    return AuthMeResponse(
+        id=authoritative_user.id,
+        email=authoritative_user.email,
+        role=authoritative_user.role,
+        patient_ids=authoritative_user.patient_ids,
+        permissions=compute_permissions(authoritative_user),
     )

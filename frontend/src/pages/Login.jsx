@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext'
 import { isDemoMode } from '../services/api'
 
 export default function Login() {
-  const { login, authError } = useAuth()
+  const { login, authError, isSupabaseConfigured } = useAuth()
   const navigate = useNavigate()
 
   const [email, setEmail] = useState('')
@@ -17,8 +17,12 @@ export default function Login() {
   const handleSignIn = async (e) => {
     e?.preventDefault()
     setLocalError('')
-    if (!email) {
+    if (!email.trim()) {
       setLocalError('Please enter an email address.')
+      return
+    }
+    if (!isDemoMode && !password) {
+      setLocalError('Please enter your password.')
       return
     }
     setLoading(true)
@@ -77,6 +81,17 @@ export default function Login() {
           <h2>Sign in to ExacerbAlert</h2>
           <p className="auth-subtitle">Use your authorized clinician or administrator account to continue.</p>
 
+          {isDemoMode && (
+            <div className="auth-config-note">
+              DEMO / SYNTHETIC DATA MODE ACTIVE: Using fictional records only. Never use for clinical care.
+            </div>
+          )}
+          {!isDemoMode && !isSupabaseConfigured && (
+            <div className="auth-config-note">
+              Authentication is unavailable. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to the frontend environment.
+            </div>
+          )}
+
           <label className="auth-field">
             <span>Email address</span>
             <div>
@@ -92,7 +107,7 @@ export default function Login() {
           </label>
 
           <label className="auth-field">
-            <span>Password / Access Token</span>
+            <span>Password</span>
             <div>
               <LockKeyhole />
               <input
@@ -114,7 +129,11 @@ export default function Login() {
 
           {displayedError && <div className="auth-message error">{displayedError}</div>}
 
-          <button className="auth-submit" type="submit" disabled={loading}>
+          <button
+            className="auth-submit"
+            type="submit"
+            disabled={loading || (!isDemoMode && !isSupabaseConfigured)}
+          >
             {loading ? 'Authenticating...' : 'Sign in'}
           </button>
 

@@ -5,7 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.app.core.auth import get_active_patient_assignments, get_current_user, verify_patient_access
+from backend.app.core.auth import (
+    get_active_patient_assignments,
+    require_authoritative_user,
+    verify_patient_access,
+)
 from backend.app.database import get_db
 from backend.app.models import Patient
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
@@ -36,7 +40,9 @@ def list_patients(
     limit: int = Query(50, ge=1, le=200, description="Maximum patient records to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     country: Optional[str] = Query(None, description="Optional filter by country (e.g. GERMANY, SPAIN)"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
     db: Session = Depends(get_db),
 ) -> PatientListResponse:
     """List patients with pagination metadata and patient-level authorization filtering."""
@@ -98,7 +104,9 @@ def list_patients(
 )
 def get_patient(
     patient_id: int,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(
+        require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
+    ),
     db: Session = Depends(get_db),
 ) -> PatientResponse:
     """Retrieve single patient record with patient-level authorization check."""

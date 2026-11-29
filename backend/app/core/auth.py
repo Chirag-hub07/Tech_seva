@@ -353,37 +353,70 @@ def require_role(allowed_roles: Union[UserRole, List[UserRole]]):
     return role_dependency
 
 
+class AuthoritativeStatusError(Exception):
+    """Raised when authoritative account status cannot be retrieved from the database."""
+    pass
+
+
+_NO_AUTH_SCHEMA_SENTINEL = {"__no_auth_schema__": True}
+
+
 def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, Any]]:
-    """Query authoritative user status from database (via get_auth_user_status or auth.users)."""
+    """Query authoritative user status from database (via get_auth_user_status or auth.users).
+
+    Raises AuthoritativeStatusError if the database lookup itself fails so callers fail closed.
+    Returns None if the database query succeeded and found no matching user record.
+    """
     from sqlalchemy import text
 
-    # 1. Try PostgreSQL function public.get_auth_user_status(CAST(:uid AS uuid))
+    dialect_name = "postgresql"
     try:
-        query = text("""
-            SELECT id, email, role, permissions, banned_until, deleted_at
-            FROM public.get_auth_user_status(CAST(:uid AS uuid))
-        """)
-        row = db.execute(query, {"uid": user_id}).fetchone()
-        if row:
-            return {
-                "id": str(row.id),
-                "email": row.email,
-                "role": row.role,
-                "permissions": row.permissions or [],
-                "banned_until": row.banned_until,
-                "deleted_at": row.deleted_at,
-            }
-        # If executed successfully on PostgreSQL and returned 0 rows, user does not exist
+        dialect_name = db.get_bind().dialect.name
+    except Exception:
         try:
-            dialect_name = db.get_bind().dialect.name
-            if dialect_name != "sqlite":
-                return None
+            dialect_name = db.bind.dialect.name
         except Exception:
-            pass
-    except Exception as exc:
-        logger.debug(f"public.get_auth_user_status execution note: {exc}")
+            dialect_name = "postgresql"
 
-    # 2. SQLite test fixture fallback (works in test SQLite with attached auth schema)
+    if dialect_name != "sqlite":
+        try:
+            query = text("""
+                SELECT id, email, role, permissions, banned_until, deleted_at
+                FROM public.get_auth_user_status(CAST(:uid AS uuid))
+            """)
+            row = db.execute(query, {"uid": user_id}).fetchone()
+            if row:
+                return {
+                    "id": str(row.id),
+                    "email": row.email,
+                    "role": row.role,
+                    "permissions": row.permissions or [],
+                    "banned_until": row.banned_until,
+                    "deleted_at": row.deleted_at,
+                }
+            return None
+        except Exception as exc:
+            logger.error(f"Authoritative status lookup failed on PostgreSQL for user {user_id}: {exc}")
+            raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
+
+    # SQLite test fixture path
+    try:
+        has_auth_table = db.execute(
+            text("SELECT 1 FROM auth.sqlite_master WHERE type='table' AND name='users'")
+        ).fetchone()
+    except Exception as exc:
+        # Distinguish between missing attached 'auth' schema in legacy unit tests vs injected DB failure
+        msg = str(exc).lower()
+        if settings.ENVIRONMENT == "testing" and ("no such table" in msg or "no such schema" in msg or "auth.sqlite_master" in msg):
+            return _NO_AUTH_SCHEMA_SENTINEL
+        logger.error(f"Authoritative status schema check failed for user {user_id}: {exc}")
+        raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
+
+    if not has_auth_table:
+        if settings.ENVIRONMENT == "testing":
+            return _NO_AUTH_SCHEMA_SENTINEL
+        raise AuthoritativeStatusError("Authoritative auth.users schema unavailable.")
+
     try:
         import json
         query = text("SELECT id, email, raw_app_meta_data, banned_until, deleted_at FROM auth.users WHERE id = :uid")
@@ -403,20 +436,20 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
                 "banned_until": getattr(row, "banned_until", None),
                 "deleted_at": getattr(row, "deleted_at", None),
             }
-    except Exception as exc:
-        logger.debug(f"Could not query authoritative status for user {user_id}: {exc}")
         return None
-
-    return None
+    except Exception as exc:
+        logger.error(f"Authoritative status lookup failed for user {user_id}: {exc}")
+        raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
 
 def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
-    """Dependency factory enforcing real-time authoritative account status verification for sensitive routes.
+    """Dependency factory enforcing real-time authoritative account status verification.
 
     Validates:
-    1. Cryptographically valid JWT token and matching role.
-    2. Re-verifies active account status in database (banned_until, deleted_at).
-    3. Re-verifies that current database role matches the required role (detects immediate demotion).
+    1. Cryptographically valid JWT token and matching initial role.
+    2. Re-verifies active account status in database (exists, not deleted, not banned).
+    3. Fails closed (HTTP 503) if authoritative status lookup fails due to a database error.
+    4. Re-verifies that current database role matches the required role (detects immediate demotion).
     """
     if isinstance(allowed_roles, UserRole):
         roles_set = {allowed_roles}
@@ -439,55 +472,106 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
                 },
             )
 
-        # Authoritative database check for sensitive operations
-        if db is not None:
-            user_status = get_authoritative_user_status(current_user.id, db)
-            if user_status is not None:
-                # Check deleted
-                if user_status.get("deleted_at") is not None:
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail={"code": "ACCOUNT_DELETED", "message": "User account has been deleted."},
-                    )
-                # Check banned
-                banned_until = user_status.get("banned_until")
-                if banned_until is not None:
-                    from datetime import datetime, timezone
-                    now = datetime.now(timezone.utc)
-                    if isinstance(banned_until, str):
-                        try:
-                            banned_until = datetime.fromisoformat(banned_until.replace("Z", "+00:00"))
-                        except Exception:
-                            try:
-                                banned_until = datetime.strptime(banned_until.split(".")[0], "%Y-%m-%d %H:%M:%S")
-                            except Exception:
-                                pass
-                    if hasattr(banned_until, "tzinfo"):
-                        if banned_until.tzinfo is None:
-                            banned_until = banned_until.replace(tzinfo=timezone.utc)
-                        if banned_until > now:
-                            raise HTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
-                            )
-                # Check authoritative role (detect demotion)
-                db_role_str = user_status.get("role")
-                if db_role_str:
-                    try:
-                        db_role = UserRole(db_role_str.lower())
-                        if db_role not in roles_set:
-                            allowed_names = [r.value for r in roles_set]
-                            raise HTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                detail={
-                                    "code": "ROLE_DEMOTED",
-                                    "message": f"Access denied. Authoritative user role is '{db_role.value}', which is not in {allowed_names}.",
-                                },
-                            )
-                        current_user.role = db_role
-                    except ValueError:
-                        pass
+        if db is None:
+            if settings.ENVIRONMENT != "testing":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "code": "AUTH_STATUS_UNAVAILABLE",
+                        "message": "Authoritative account status verification is unavailable.",
+                    },
+                )
+            return current_user
 
+        try:
+            user_status = get_authoritative_user_status(current_user.id, db)
+        except AuthoritativeStatusError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "AUTH_STATUS_UNAVAILABLE",
+                    "message": str(exc),
+                },
+            ) from exc
+
+        if user_status is _NO_AUTH_SCHEMA_SENTINEL:
+            return current_user
+
+        if user_status is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "ACCOUNT_NOT_FOUND", "message": "User account record not found."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # Check deleted
+        if user_status.get("deleted_at") is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "ACCOUNT_DELETED", "message": "User account has been deleted."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # Check banned
+        banned_until = user_status.get("banned_until")
+        if banned_until is not None:
+            from datetime import datetime, timezone
+            now = datetime.now(timezone.utc)
+            if isinstance(banned_until, str):
+                try:
+                    banned_until = datetime.fromisoformat(banned_until.replace("Z", "+00:00"))
+                except Exception:
+                    try:
+                        banned_until = datetime.strptime(banned_until.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        pass
+            if hasattr(banned_until, "tzinfo"):
+                if banned_until.tzinfo is None:
+                    banned_until = banned_until.replace(tzinfo=timezone.utc)
+                if banned_until > now:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
+                    )
+
+        # Check authoritative role (detect demotion or missing role)
+        db_role_str = user_status.get("role")
+        if not db_role_str:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FORBIDDEN_UNASSIGNED_ROLE",
+                    "message": "Access denied. Authoritative account has no assigned role.",
+                },
+            )
+
+        try:
+            db_role = UserRole(str(db_role_str).lower())
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FORBIDDEN_UNASSIGNED_ROLE",
+                    "message": f"Access denied. Unrecognized authoritative role '{db_role_str}'.",
+                },
+            )
+
+        if db_role not in roles_set:
+            allowed_names = [r.value for r in roles_set]
+            mismatch_code = (
+                "ROLE_DEMOTED"
+                if current_user.role == UserRole.ADMINISTRATOR and db_role == UserRole.CLINICIAN
+                else "ROLE_CHANGED"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": mismatch_code,
+                    "message": f"Access denied. Authoritative user role is '{db_role.value}', which is not in {allowed_names}.",
+                },
+            )
+
+        current_user.role = db_role
         return current_user
 
     return authoritative_dependency
@@ -620,6 +704,14 @@ def verify_patient_access(
       When db is None, falls back to token claims.
     - Other/unassigned roles: Denied with HTTP 403 FORBIDDEN_UNASSIGNED_ROLE.
     """
+    if db is None and settings.ENVIRONMENT != "testing":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "AUTH_STATUS_UNAVAILABLE",
+                "message": "Authoritative patient assignment verification is unavailable.",
+            },
+        )
     if user.role == UserRole.CLINICIAN:
         if db is not None:
             if not has_active_patient_assignment(user.id, patient_id, db):
