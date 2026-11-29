@@ -1672,10 +1672,14 @@ def phase_3c_prototype_base64url_fixture():
 
     yield
 
-    # Clean teardown: strictly remove Phase 3C prototype objects from database
+    # Clean teardown: preserve auth_internal if permanent Phase 3C signing_keys table is present
     with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.execute("DROP SCHEMA IF EXISTS auth_internal CASCADE;")
+            cur.execute("""
+                SELECT 1 FROM pg_tables WHERE schemaname = 'auth_internal' AND tablename = 'signing_keys';
+            """)
+            if not cur.fetchone():
+                cur.execute("DROP SCHEMA IF EXISTS auth_internal CASCADE;")
 
 
 @pytest.mark.skipif(not POSTGRES_AVAILABLE, reason=SKIP_REASON)

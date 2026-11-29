@@ -168,14 +168,19 @@ def test_administrator_with_explicit_patient_assignment_can_access_patient(
     assert data["id"] == 1
 
 
-def test_administrator_can_access_user_management(raw_client: TestClient, admin_token: str):
+def test_administrator_can_access_user_management(raw_client: TestClient, admin_token: str, mock_db_session: Session):
     """Verify administrator can access the user management endpoint."""
-    response = raw_client.get(
-        "/api/v1/admin/users",
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
-    assert response.status_code == status.HTTP_200_OK
-    assert isinstance(response.json(), list)
+    from backend.app.database import get_db
+    app.dependency_overrides[get_db] = lambda: mock_db_session
+    try:
+        response = raw_client.get(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == status.HTTP_200_OK
+        assert isinstance(response.json(), list)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_clinician_denied_user_management(raw_client: TestClient, clinician_token: str):
@@ -218,15 +223,15 @@ def test_unassigned_user_denied_all_clinical_and_admin_resources(raw_client: Tes
     assert patient_resp.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_alert_acknowledgment_writes_remain_disabled(raw_client: TestClient, clinician_token: str):
-    """Verify alert acknowledgment returns HTTP 501 Not Implemented (writes safely disabled)."""
+def test_alert_acknowledgment_forbidden_for_administrator(raw_client: TestClient, admin_token: str):
+    """Verify administrator is denied access (HTTP 403) to alert acknowledgment."""
     response = raw_client.patch(
         "/api/v1/alerts/1/acknowledge",
-        headers={"Authorization": f"Bearer {clinician_token}"},
+        headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert response.status_code == status.HTTP_501_NOT_IMPLEMENTED
+    assert response.status_code == status.HTTP_403_FORBIDDEN
     data = response.json()
-    assert "WRITES_DISABLED" in data["error"]["code"]
+    assert "FORBIDDEN" in data["error"]["code"]
 
 
 def test_admin_self_demotion_prevention(raw_client: TestClient, admin_token: str):
@@ -251,6 +256,19 @@ def test_non_admin_cannot_assign_patient_access(raw_client: TestClient, clinicia
         json={"patient_ids": ["1", "2", "3", "99"]},
     )
     assert response.status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_legacy_patient_access_assignment_permanently_disabled(raw_client: TestClient, admin_token: str):
+    """SECURITY TEST: Direct patient access assignment via user metadata is permanently disabled with 501."""
+    response = raw_client.post(
+        "/api/v1/admin/users/550e8400-e29b-41d4-a716-446655440001/patient-access",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"patient_ids": ["1", "2", "3"]},
+    )
+    assert response.status_code == status.HTTP_501_NOT_IMPLEMENTED
+    data = response.json()
+    msg = data.get("error", {}).get("message") or data.get("detail", "")
+    assert "LEGACY_METADATA_DISABLED" in msg
 
 
 def test_revoked_patient_assignment_denied(raw_client: TestClient, mock_db_session: Session):

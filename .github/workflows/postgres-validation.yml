@@ -1,4 +1,4 @@
-name: Phase 3B PostgreSQL 16 Security & Integration Validation
+name: PostgreSQL 16 Security & Integration Validation
 
 on:
   push:
@@ -7,7 +7,10 @@ on:
       - main
     paths:
       - 'database/migrations/phase_3b/**'
-      - 'backend/tests/test_phase_3b_postgres.py'
+      - 'database/migrations/phase_3c/**'
+      - 'backend/app/**'
+      - 'backend/tests/**'
+      - 'scripts/**'
       - '.github/workflows/postgres-validation.yml'
   pull_request:
     branches:
@@ -20,8 +23,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  validate-phase-3b-postgres:
-    name: PostgreSQL 16 Security & 29-Vector Suite
+  validate-postgres:
+    name: PostgreSQL 16 Security, RBAC & Actor Claim Suites
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -60,14 +63,38 @@ jobs:
         run: |
           python -c "import psycopg; conn = psycopg.connect('postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci'); print('PostgreSQL version:', conn.execute('SELECT version();').fetchone()[0]); conn.close()"
 
-      - name: Execute 29-Vector Phase 3B PostgreSQL Integration Test Suite
+      - name: Execute Phase 3B PostgreSQL Integration Test Suite
         # Strictly uses isolated disposable container URL (exacerbalert_ci); live Supabase integration is completely omitted
         env:
           TEST_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
+          TEST_BACKEND_ROLE_URL: postgresql://exacerbalert_backend:disposable_backend_ci_password_123@localhost:5432/exacerbalert_ci
+          ENVIRONMENT: testing
+          ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
         run: |
           pytest backend/tests/test_phase_3b_postgres.py -v -s --tb=short
 
+      - name: Execute Phase 3C Database Actor Claims & Write-Path Integration Suite
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
+          TEST_BACKEND_ROLE_URL: postgresql://exacerbalert_backend:disposable_backend_ci_password_123@localhost:5432/exacerbalert_ci
+          ENVIRONMENT: testing
+          ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
+        run: |
+          pytest backend/tests/test_phase_3c_postgres.py -v -s --tb=short
+
+      - name: Execute Signing Key Provisioner Security Test Suite
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
+          DATABASE_URL: postgresql://postgres:disposable_ci_password_789@localhost:5432/exacerbalert_ci
+          ENVIRONMENT: testing
+          ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
+        run: |
+          pytest backend/tests/test_provision_signing_key.py -v -s --tb=short
+
       - name: Execute Backend Unit and RBAC Test Suite
+        env:
+          ENVIRONMENT: testing
+          ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
         run: |
           pytest backend/tests/test_health.py backend/tests/test_auth.py backend/tests/test_rbac.py backend/tests/test_alerts.py backend/tests/test_measurements.py backend/tests/test_patients.py backend/tests/test_predictions.py -v
 
