@@ -28,6 +28,7 @@ ISOLATED_ENV_VARS = (
     "ACTOR_CLAIM_ACTIVE_KID",
     "ACTOR_CLAIM_LIFETIME_SECONDS",
     "ACTOR_CLAIM_ENABLED",
+    "DEV_TOKEN_ENDPOINT_ENABLED",
 )
 
 NON_TESTING_ENVIRONMENTS = ("development", "staging", "production")
@@ -141,8 +142,8 @@ def test_empty_secret_fails_closed_outside_testing(environment: str) -> None:
 
 
 def test_fallback_secret_not_applied_when_actor_claims_disabled() -> None:
-    """Disabling actor claims (existing behaviour) must not silently inject the test secret."""
-    cfg = build_settings(ENVIRONMENT="production", ACTOR_CLAIM_ENABLED=False)
+    """Disabling actor claims (permitted only in testing) must not silently inject the test secret."""
+    cfg = build_settings(ENVIRONMENT="testing", ACTOR_CLAIM_ENABLED=False)
     assert cfg.ACTOR_CLAIM_SECRET_KEY is None
 
 
@@ -273,6 +274,7 @@ def test_env_example_declares_required_settings() -> None:
     assert values.get("ENVIRONMENT") == "production"
     for key in ("ACTOR_CLAIM_SECRET_KEY", "ACTOR_CLAIM_ACTIVE_KID", "ACTOR_CLAIM_LIFETIME_SECONDS", "ACTOR_CLAIM_ENABLED"):
         assert key in values, f"{key} missing from backend/.env.example"
+    assert values.get("DEV_TOKEN_ENDPOINT_ENABLED") == "false"
 
 
 def test_env_example_contains_no_secret_material() -> None:
@@ -299,3 +301,92 @@ def test_module_settings_loaded_in_testing_mode() -> None:
 
     assert settings.ENVIRONMENT == "testing"
     assert settings.ACTOR_CLAIM_SECRET_KEY
+
+
+# ==============================================================================
+# 8. Development token endpoint opt-in (S2, SEC-01 part 2)
+# ==============================================================================
+
+
+def test_dev_token_endpoint_disabled_by_default() -> None:
+    cfg = build_settings(ENVIRONMENT="development", ACTOR_CLAIM_SECRET_KEY=strong_secret())
+    assert cfg.DEV_TOKEN_ENDPOINT_ENABLED is False
+    assert cfg.dev_token_endpoint_active is False
+
+
+def test_dev_token_endpoint_active_only_with_development_opt_in() -> None:
+    cfg = build_settings(
+        ENVIRONMENT="development",
+        DEV_TOKEN_ENDPOINT_ENABLED=True,
+        ACTOR_CLAIM_SECRET_KEY=strong_secret(),
+    )
+    assert cfg.dev_token_endpoint_active is True
+
+
+def test_dev_token_opt_in_has_no_effect_in_testing() -> None:
+    cfg = build_settings(ENVIRONMENT="testing", DEV_TOKEN_ENDPOINT_ENABLED=True)
+    assert cfg.dev_token_endpoint_active is False
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_dev_token_opt_in_rejected_in_staging_and_production(environment: str) -> None:
+    with pytest.raises(ValidationError) as exc:
+        build_settings(
+            ENVIRONMENT=environment,
+            DEV_TOKEN_ENDPOINT_ENABLED=True,
+            ACTOR_CLAIM_SECRET_KEY=strong_secret(),
+        )
+    assert "DEV_TOKEN_ENDPOINT_ENABLED must not be true" in str(exc.value)
+
+
+def test_dev_token_opt_in_rejected_from_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DEV_TOKEN_ENDPOINT_ENABLED", "true")
+    monkeypatch.setenv("ACTOR_CLAIM_SECRET_KEY", strong_secret())
+    with pytest.raises(ValidationError):
+        build_settings()
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_dev_token_opt_out_accepted_in_staging_and_production(environment: str) -> None:
+    cfg = build_settings(
+        ENVIRONMENT=environment,
+        DEV_TOKEN_ENDPOINT_ENABLED=False,
+        ACTOR_CLAIM_SECRET_KEY=strong_secret(),
+    )
+    assert cfg.dev_token_endpoint_active is False
+
+
+# ==============================================================================
+# 9. ACTOR_CLAIM_ENABLED=false is permitted only in testing (S2 review item)
+# ==============================================================================
+
+
+@pytest.mark.parametrize("environment", NON_TESTING_ENVIRONMENTS)
+def test_actor_claims_cannot_be_disabled_outside_testing(environment: str) -> None:
+    with pytest.raises(ValidationError) as exc:
+        build_settings(
+            ENVIRONMENT=environment,
+            ACTOR_CLAIM_ENABLED=False,
+            ACTOR_CLAIM_SECRET_KEY=strong_secret(),
+        )
+    assert "ACTOR_CLAIM_ENABLED=false is permitted only when ENVIRONMENT=testing" in str(exc.value)
+
+
+@pytest.mark.parametrize("environment", NON_TESTING_ENVIRONMENTS)
+def test_actor_claims_disabled_without_secret_rejected_outside_testing(environment: str) -> None:
+    with pytest.raises(ValidationError):
+        build_settings(ENVIRONMENT=environment, ACTOR_CLAIM_ENABLED=False)
+
+
+def test_actor_claims_disabled_from_process_environment_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("ACTOR_CLAIM_ENABLED", "false")
+    monkeypatch.setenv("ACTOR_CLAIM_SECRET_KEY", strong_secret())
+    with pytest.raises(ValidationError):
+        build_settings()
+
+
+def test_actor_claims_may_be_disabled_in_testing() -> None:
+    cfg = build_settings(ENVIRONMENT="testing", ACTOR_CLAIM_ENABLED=False)
+    assert cfg.ACTOR_CLAIM_ENABLED is False

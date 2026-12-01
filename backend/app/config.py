@@ -115,8 +115,25 @@ class Settings(BaseSettings):
     )
     ACTOR_CLAIM_ENABLED: bool = Field(
         default=True,
-        description="Enforce database actor claims on write operations",
+        description=(
+            "Enforce database actor claims on write operations. "
+            "May be disabled only when ENVIRONMENT=testing."
+        ),
     )
+
+    # Local development token issuance (POST /auth/token). Disabled by default.
+    DEV_TOKEN_ENDPOINT_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in for the local development token endpoint and its in-process signing key. "
+            "Effective only when ENVIRONMENT=development; rejected at startup in staging and production."
+        ),
+    )
+
+    @property
+    def dev_token_endpoint_active(self) -> bool:
+        """True only when development token issuance is explicitly enabled in the development environment."""
+        return self.ENVIRONMENT == "development" and self.DEV_TOKEN_ENDPOINT_ENABLED is True
 
     @field_validator("ENVIRONMENT", mode="before")
     @classmethod
@@ -141,6 +158,21 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY is the publicly known testing-only secret, "
                 f"which is permitted only when ENVIRONMENT=testing (current ENVIRONMENT={self.ENVIRONMENT})."
+            )
+
+        # Development token issuance can never be enabled in staging or production.
+        if self.DEV_TOKEN_ENDPOINT_ENABLED and self.ENVIRONMENT in ("staging", "production"):
+            raise ValueError(
+                "CRITICAL SECURITY FAILURE: DEV_TOKEN_ENDPOINT_ENABLED must not be true when "
+                f"ENVIRONMENT={self.ENVIRONMENT}; development token issuance is permitted only in development."
+            )
+
+        # Every write route issues an actor claim, and PostgreSQL gateways always verify it. Disabling
+        # actor claims outside testing would leave write paths without a signing secret, so fail closed.
+        if not self.ACTOR_CLAIM_ENABLED and not is_testing:
+            raise ValueError(
+                "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_ENABLED=false is permitted only when ENVIRONMENT=testing "
+                f"(current ENVIRONMENT={self.ENVIRONMENT}); write operations require a configured actor-claim secret."
             )
 
         if self.ACTOR_CLAIM_ENABLED:

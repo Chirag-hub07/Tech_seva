@@ -1,13 +1,17 @@
 """Authentication endpoints for current session inspection and development tokens."""
 
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from starlette.routing import Match
+from starlette.types import Scope
 from sqlalchemy.orm import Session
 
 from backend.app.config import settings
 from backend.app.core.auth import (
     AssignmentLookupError,
+    DevTokenUnavailableError,
     create_dev_token,
     get_active_patient_assignments,
     require_authoritative_user,
@@ -63,34 +67,72 @@ def compute_permissions(user: AuthenticatedUser) -> List[str]:
     return perms
 
 
-@router.post(
+def require_dev_token_endpoint_enabled() -> None:
+    """Hide the development token endpoint (HTTP 404) unless explicitly enabled in development."""
+    if not settings.dev_token_endpoint_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+
+class DevTokenRoute(APIRoute):
+    """Route class that enforces the development opt-in before any request parsing.
+
+    While disabled, the route does not match at all, so every method returns the same 404 as a
+    non-existent path (no 405 or 422 that would reveal the endpoint). The handler re-checks the opt-in as
+    defense in depth, because FastAPI parses the JSON body before resolving dependencies.
+    """
+
+    def matches(self, scope: Scope) -> Tuple[Match, Dict[str, Any]]:
+        if not settings.dev_token_endpoint_active:
+            return Match.NONE, {}
+        return super().matches(scope)
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_handler = super().get_route_handler()
+
+        async def guarded_handler(request: Request) -> Response:
+            require_dev_token_endpoint_enabled()
+            return await original_handler(request)
+
+        return guarded_handler
+
+
+dev_token_router = APIRouter(route_class=DevTokenRoute)
+
+
+@dev_token_router.post(
     "/token",
     response_model=TokenResponse,
     status_code=status.HTTP_200_OK,
-    summary="Issue or exchange authentication token",
-    description="Issues an asymmetric ES256 Supabase JWT for authenticated session initialization.",
+    summary="Issue local development token (development opt-in only)",
+    description=(
+        "Issues an ES256 JWT signed by an in-process development key. Available only when "
+        "ENVIRONMENT=development and DEV_TOKEN_ENDPOINT_ENABLED=true; otherwise returns 404."
+    ),
+    include_in_schema=settings.dev_token_endpoint_active,
 )
 def issue_token(payload: TokenRequest) -> TokenResponse:
-    """Issue session token with cryptographic ES256 signature."""
-    # Token issuance is restricted strictly to local development and automated testing
-    if settings.ENVIRONMENT not in ("development", "testing"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Direct token issuance endpoint is disabled in non-development environments.",
-        )
-
-    # In development/testing, issue signed ES256 token matching the requested role
+    """Issue a local development session token with cryptographic ES256 signature."""
+    # In development (explicit opt-in), issue signed ES256 token matching the requested role
     role = payload.role or (UserRole.ADMINISTRATOR if "admin" in (payload.email or "").lower() else UserRole.CLINICIAN)
     email = payload.email or ("admin@exacerbalert.org" if role == UserRole.ADMINISTRATOR else "dr.smith@exacerbalert.org")
     sub = "550e8400-e29b-41d4-a716-446655440002" if role == UserRole.ADMINISTRATOR else "550e8400-e29b-41d4-a716-446655440001"
     patient_ids = [str(i) for i in range(1, 100)] if role == UserRole.CLINICIAN else []
 
-    token = create_dev_token(
-        sub=sub,
-        email=email,
-        role=role,
-        patient_ids=patient_ids,
-    )
+    try:
+        token = create_dev_token(
+            sub=sub,
+            email=email,
+            role=role,
+            patient_ids=patient_ids,
+        )
+    except DevTokenUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "DEV_TOKEN_UNAVAILABLE",
+                "message": "Development token issuance is unavailable.",
+            },
+        ) from exc
 
     user_ctx = AuthenticatedUser(
         id=sub,
@@ -111,6 +153,10 @@ def issue_token(payload: TokenRequest) -> TokenResponse:
             permissions=compute_permissions(user_ctx),
         ),
     )
+
+
+# Mount the guarded development token route under /auth (route class is preserved on inclusion).
+router.include_router(dev_token_router)
 
 
 @router.get(
