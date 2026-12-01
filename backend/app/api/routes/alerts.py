@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from backend.app.api.routes.patients import get_patient_or_404
 from backend.app.core.actor_claims import issue_actor_claim, set_transaction_actor_claim
 from backend.app.core.auth import require_authoritative_user, verify_patient_access
+from backend.app.core.db_errors import GatewayErrorResponse, raise_database_http_error
 from backend.app.database import get_db
 from backend.app.models import Alert, ClinicianPatientAssignment
 from backend.app.schemas.alert import AlertListResponse, AlertResponse, AlertStatus
@@ -139,16 +140,17 @@ def acknowledge_alert(
             )
         except Exception as exc:
             db.rollback()
-            err_msg = str(exc)
-            if "ALERT_NOT_FOUND" in err_msg:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Alert with ID {alert_id} not found.")
-            elif "ALERT_NOT_PENDING" in err_msg:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Alert is not in pending status.")
-            elif "UNAUTHORIZED_CLINICIAN_ASSIGNMENT" in err_msg or "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Clinician does not hold active assignment to patient.")
-            else:
-                logger.error(f"Failed to acknowledge alert {alert_id}: {exc}")
-                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to acknowledge alert.")
+            raise_database_http_error(
+                logger,
+                "acknowledge_alert",
+                exc,
+                fallback=GatewayErrorResponse(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "ALERT_ACKNOWLEDGE_FAILED",
+                    "Failed to acknowledge alert.",
+                ),
+                alert_id=alert_id,
+            )
     else:
         # Fallback for SQLite in-memory test environments
         alert = db.query(Alert).filter(Alert.id == alert_id).first()

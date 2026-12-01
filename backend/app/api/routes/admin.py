@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.actor_claims import issue_actor_claim, set_transaction_actor_claim
 from backend.app.core.auth import get_current_user, require_authoritative_user, require_role
+from backend.app.core.db_errors import GatewayErrorResponse, log_database_error, raise_database_http_error
 from backend.app.database import get_db
 from backend.app.models import ClinicianPatientAssignment
 from backend.app.schemas.auth import (
@@ -81,17 +82,16 @@ def list_users(
             return users
         except Exception as exc:
             db.rollback()
-            err_msg = str(exc)
-            if "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Forbidden: Only active administrators can list the user directory.",
-                )
-            logger.error(f"Protected user-directory gateway failed: {exc}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Unable to retrieve user directory."},
-            ) from exc
+            raise_database_http_error(
+                logger,
+                "list_users",
+                exc,
+                fallback=GatewayErrorResponse(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "AUTH_STATUS_UNAVAILABLE",
+                    "Unable to retrieve user directory.",
+                ),
+            )
 
     # Isolated SQLite unit-test path: derive patient_ids strictly from clinician_patient_assignments
     from backend.app.config import settings
@@ -146,7 +146,7 @@ def list_users(
             )
         return users
     except Exception as exc:
-        logger.error(f"Failed to query test user directory: {exc}")
+        log_database_error(logger, "list_users_test_directory", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Failed to retrieve users from database."},
@@ -239,28 +239,17 @@ def assign_user_role(
             )
         except Exception as exc:
             db.rollback()
-            err_msg = str(exc)
-            if "TARGET_USER_NOT_FOUND" in err_msg or "P0002" in err_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"User with ID '{user_id}' not found.",
-                )
-            elif "SELF_DEMOTION_FORBIDDEN" in err_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Self-demotion protection: Administrators cannot remove their own administrator privileges.",
-                )
-            elif "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Forbidden: Only administrators can assign roles.",
-                )
-            else:
-                logger.error(f"Failed to update user role for {user_id}: {exc}")
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to update role for user '{user_id}'.",
-                )
+            raise_database_http_error(
+                logger,
+                "update_user_role",
+                exc,
+                fallback=GatewayErrorResponse(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "ROLE_UPDATE_FAILED",
+                    "Failed to update user role.",
+                ),
+                user_id=user_id,
+            )
     else:
         # Fallback for SQLite in-memory test environments
         try:
@@ -295,7 +284,7 @@ def assign_user_role(
         except HTTPException:
             raise
         except Exception as exc:
-            logger.error(f"Failed to update user role for {user_id}: {exc}")
+            log_database_error(logger, "update_user_role_test_directory", exc, user_id=user_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to update role for user '{user_id}'.",
@@ -364,7 +353,7 @@ def list_assignments(
                 for row in rows
             ]
         except Exception as exc:
-            logger.error(f"Failed to list clinician-patient assignments: {exc}")
+            log_database_error(logger, "list_assignments", exc)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Unable to retrieve patient assignments."},
@@ -455,21 +444,17 @@ def create_assignment(
             )
         except Exception as exc:
             db.rollback()
-            err_msg = str(exc)
-            if "DUPLICATE_ACTIVE_ASSIGNMENT" in err_msg or "23505" in err_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Active assignment already exists for clinician {payload.clinician_id} and patient {payload.patient_id}.",
-                )
-            elif "TARGET_CLINICIAN_NOT_FOUND" in err_msg or "PATIENT_NOT_FOUND" in err_msg:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=err_msg)
-            elif "TARGET_NOT_A_CLINICIAN" in err_msg or "TARGET_CLINICIAN_BANNED" in err_msg or "TARGET_CLINICIAN_DELETED" in err_msg:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg)
-            elif "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Only administrators can create assignments.")
-            else:
-                logger.error(f"Failed to create assignment: {exc}")
-                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Assignment creation failed.")
+            raise_database_http_error(
+                logger,
+                "create_assignment",
+                exc,
+                fallback=GatewayErrorResponse(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "ASSIGNMENT_CREATE_FAILED",
+                    "Assignment creation failed.",
+                ),
+                patient_id=payload.patient_id,
+            )
     else:
         # Fallback for SQLite in-memory test environments
         cpa = ClinicianPatientAssignment(
@@ -546,16 +531,17 @@ def revoke_assignment(
             )
         except Exception as exc:
             db.rollback()
-            err_msg = str(exc)
-            if "ASSIGNMENT_NOT_FOUND" in err_msg:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Assignment with ID {assignment_id} not found.")
-            elif "ASSIGNMENT_ALREADY_REVOKED" in err_msg:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Assignment is already revoked.")
-            elif "FORBIDDEN_ROLE" in err_msg or "28000" in err_msg:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Only administrators can revoke assignments.")
-            else:
-                logger.error(f"Failed to revoke assignment {assignment_id}: {exc}")
-                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Assignment revocation failed.")
+            raise_database_http_error(
+                logger,
+                "revoke_assignment",
+                exc,
+                fallback=GatewayErrorResponse(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "ASSIGNMENT_REVOKE_FAILED",
+                    "Assignment revocation failed.",
+                ),
+                assignment_id=assignment_id,
+            )
     else:
         # Fallback for SQLite in-memory test environments
         cpa = db.query(ClinicianPatientAssignment).filter(ClinicianPatientAssignment.id == assignment_id).first()

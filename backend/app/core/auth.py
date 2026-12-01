@@ -12,6 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from sqlalchemy.orm import Session
 from backend.app.config import settings
+from backend.app.core.db_errors import log_database_error
 from backend.app.database import get_db
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
 
@@ -482,7 +483,7 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
                 }
             return None
         except Exception as exc:
-            logger.error(f"Authoritative status lookup failed on PostgreSQL for user {user_id}: {exc}")
+            log_database_error(logger, "authoritative_status_lookup", exc, user_id=user_id)
             raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
     # SQLite test fixture path
@@ -495,7 +496,7 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
         msg = str(exc).lower()
         if settings.ENVIRONMENT == "testing" and ("no such table" in msg or "no such schema" in msg or "auth.sqlite_master" in msg):
             return _NO_AUTH_SCHEMA_SENTINEL
-        logger.error(f"Authoritative status schema check failed for user {user_id}: {exc}")
+        log_database_error(logger, "authoritative_status_schema_check", exc, user_id=user_id)
         raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
     if not has_auth_table:
@@ -524,7 +525,7 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
             }
         return None
     except Exception as exc:
-        logger.error(f"Authoritative status lookup failed for user {user_id}: {exc}")
+        log_database_error(logger, "authoritative_status_lookup_test_directory", exc, user_id=user_id)
         raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
 
@@ -699,7 +700,7 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.error(f"PostgreSQL active assignment check failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignment_check", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to verify patient assignment.") from exc
     else:
         query = text("""
@@ -713,7 +714,7 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.error(f"Active assignment check failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignment_check_test_directory", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to verify patient assignment.") from exc
 
 
@@ -747,7 +748,7 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.error(f"PostgreSQL active assignments query failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignments_query", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
     else:
         query = text("""
@@ -760,7 +761,7 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.error(f"Active assignments query failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignments_query_test_directory", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
 
 

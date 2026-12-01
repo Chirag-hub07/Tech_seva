@@ -7,6 +7,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 from backend.app.config import settings
+from backend.app.core.db_errors import describe_db_error, log_database_error
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,8 @@ def get_engine() -> Optional[Engine]:
             pool_recycle=settings.DB_POOL_RECYCLE,
             pool_size=settings.DB_POOL_SIZE,
             max_overflow=settings.DB_MAX_OVERFLOW,
+            # Never render bound parameters (client IP, user agent, identifiers) in exception text or logs.
+            hide_parameters=True,
         )
         if settings.ENVIRONMENT != "testing":
             try:
@@ -136,7 +139,10 @@ def get_engine() -> Optional[Engine]:
                 raise
             except Exception as exc:
                 # Connectivity errors during lazy engine creation are handled by callers/verify_database
-                logger.warning(f"PostgreSQL runtime identity check deferred due to connection error: {exc}")
+                logger.warning(
+                    "PostgreSQL runtime identity check deferred due to connection error: "
+                    f"{describe_db_error(exc).log_summary()}"
+                )
 
         _engine = candidate_engine
         _SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
@@ -145,7 +151,7 @@ def get_engine() -> Optional[Engine]:
     except RuntimeDatabaseIdentityError:
         raise
     except Exception as exc:
-        logger.error(f"Failed to initialize database engine: {exc}")
+        logger.error(f"Failed to initialize database engine: {describe_db_error(exc).log_summary()}")
         return None
 
 
@@ -225,10 +231,12 @@ def verify_database() -> Dict[str, Any]:
     except RuntimeDatabaseIdentityError:
         raise
     except Exception as exc:
-        logger.error(f"Database verification query failed: {exc}")
+        log_database_error(logger, "verify_database", exc)
+        # Generic, safe health payload: never expose driver messages (hosts, roles, SQL) to callers.
         return {
             "status": "error",
             "connected": False,
-            "error": str(exc),
+            "message": "Database connectivity check failed.",
+            "error": "DATABASE_UNAVAILABLE",
             "tables": [],
         }

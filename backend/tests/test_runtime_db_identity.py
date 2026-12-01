@@ -525,3 +525,170 @@ def test_migration_removes_legacy_overload_recreated_by_phase_3b() -> None:
         (PROTECTED_REVOKE_SIGNATURE,),
     )[0]
     assert protected_exec is True
+
+
+# ==============================================================================
+# S4 / S5: Real gateway errors are mapped by SQLSTATE/prefix and never leak SQL, parameters or input
+# ==============================================================================
+
+S45_UA_MARKER = "S45-UA-MARKER"
+S45_MALICIOUS_USER_AGENT = (
+    "Mozilla/5.0 FORBIDDEN_ROLE ASSIGNMENT_NOT_FOUND: 28000 23505 P0002 DUPLICATE_ACTIVE_ASSIGNMENT "
+    f"'); DROP TABLE public.alerts;-- {S45_UA_MARKER}"
+)
+S45_LEAK_MARKERS = ("[SQL:", "[parameters:", "SQL parameters hidden", S45_UA_MARKER, "DROP TABLE", "SELECT ")
+
+
+def _assert_no_s45_leaks(text_value: str) -> None:
+    for marker in S45_LEAK_MARKERS:
+        assert marker not in text_value, f"leaked {marker!r}: {text_value[:300]}"
+
+
+@pytest.fixture
+def s45_gateway_env(monkeypatch):
+    """Seed an administrator, a clinician and a patient; run FastAPI as exacerbalert_backend."""
+    if not PG_READY:
+        pytest.skip("Disposable local PostgreSQL 16 not configured")
+    admin_id, clinician_id, patient_id = str(uuid.uuid4()), str(uuid.uuid4()), 91003
+    with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO auth.users (id, email, raw_app_meta_data)
+                VALUES (%s, %s, '{"role": "administrator"}'::jsonb), (%s, %s, '{"role": "clinician"}'::jsonb)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (admin_id, f"s45-admin-{admin_id[:8]}@test.org", clinician_id, f"s45-clin-{clinician_id[:8]}@test.org"),
+            )
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'patients'
+                  AND column_name IN ('participant_id', 'patient_code')
+                LIMIT 1
+                """
+            )
+            code_col = (cur.fetchone() or ("patient_code",))[0]
+            cur.execute(
+                f"INSERT INTO public.patients (id, {code_col}) OVERRIDING SYSTEM VALUE VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING",
+                (patient_id, f"S45-{patient_id}"),
+            )
+    monkeypatch.setattr(settings, "DATABASE_URL", TEST_BACKEND_URL)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert db_module.get_engine() is not None
+
+    def headers(user_id: str, role: str) -> dict:
+        return {
+            "Authorization": f"Bearer {make_jwt(sub=user_id, role=role)}",
+            "User-Agent": S45_MALICIOUS_USER_AGENT,
+        }
+
+    return {"admin_id": admin_id, "clinician_id": clinician_id, "patient_id": patient_id, "headers": headers}
+
+
+def test_real_server_error_diagnostics_are_extracted_safely(monkeypatch) -> None:
+    """Prefix and SQLSTATE come from real PostgreSQL diagnostics; the engine hides bound parameters."""
+    if not PG_READY:
+        pytest.skip("Disposable local PostgreSQL 16 not configured")
+    from sqlalchemy.exc import DBAPIError
+
+    from backend.app.core.db_errors import describe_db_error, map_database_error
+
+    monkeypatch.setattr(settings, "DATABASE_URL", TEST_BACKEND_URL)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    engine = db_module.get_engine()
+    with engine.connect() as conn:
+        with pytest.raises(DBAPIError) as exc_info:
+            conn.execute(
+                text("SELECT * FROM public.acknowledge_alert(:alert_id, :ip, :ua)"),
+                {"alert_id": 1, "ip": "10.9.8.7", "ua": S45_MALICIOUS_USER_AGENT},
+            )
+
+    exc = exc_info.value
+    assert S45_UA_MARKER not in str(exc) and "10.9.8.7" not in str(exc)  # hide_parameters=True
+    info = describe_db_error(exc)
+    assert (info.sqlstate, info.prefix) == ("28000", "NO_ACTOR_CLAIM")
+    assert exc.orig.diag.message_primary.startswith("NO_ACTOR_CLAIM:")
+    assert map_database_error(exc).code == "ACTOR_CLAIM_REJECTED"
+
+
+def test_real_gateway_errors_are_mapped_safely_over_http(s45_gateway_env, caplog) -> None:
+    env = s45_gateway_env
+    admin_h = env["headers"](env["admin_id"], "administrator")
+    clin_h = env["headers"](env["clinician_id"], "clinician")
+    responses = []
+
+    with caplog.at_level("DEBUG"):
+        with TestClient(app) as client:
+            missing_patient = client.post(
+                "/api/v1/admin/assignments", headers=admin_h,
+                json={"clinician_id": env["clinician_id"], "patient_id": 999999901},
+            )
+            created = client.post(
+                "/api/v1/admin/assignments", headers=admin_h,
+                json={"clinician_id": env["clinician_id"], "patient_id": env["patient_id"]},
+            )
+            assert created.status_code == 201, created.text
+            assignment_id = created.json()["id"]
+            duplicate = client.post(
+                "/api/v1/admin/assignments", headers=admin_h,
+                json={"clinician_id": env["clinician_id"], "patient_id": env["patient_id"]},
+            )
+            not_a_clinician = client.post(
+                "/api/v1/admin/assignments", headers=admin_h,
+                json={"clinician_id": env["admin_id"], "patient_id": env["patient_id"]},
+            )
+            revoked = client.post(f"/api/v1/admin/assignments/{assignment_id}/revoke", headers=admin_h)
+            assert revoked.status_code == 200, revoked.text
+            already_revoked = client.post(f"/api/v1/admin/assignments/{assignment_id}/revoke", headers=admin_h)
+            missing_assignment = client.post("/api/v1/admin/assignments/999999902/revoke", headers=admin_h)
+            missing_alert = client.patch("/api/v1/alerts/999999903/acknowledge", headers=clin_h)
+            missing_user = client.post(
+                f"/api/v1/admin/users/{uuid.uuid4()}/role", headers=admin_h, json={"role": "clinician"}
+            )
+            responses = [
+                (missing_patient, 404, "PATIENT_NOT_FOUND"),
+                (duplicate, 409, "DUPLICATE_ACTIVE_ASSIGNMENT"),
+                (not_a_clinician, 400, "TARGET_NOT_A_CLINICIAN"),
+                (already_revoked, 409, "ASSIGNMENT_ALREADY_REVOKED"),
+                (missing_assignment, 404, "ASSIGNMENT_NOT_FOUND"),
+                (missing_alert, 404, "ALERT_NOT_FOUND"),
+                (missing_user, 404, "USER_NOT_FOUND"),
+            ]
+
+    for response, expected_status, expected_code in responses:
+        assert response.status_code == expected_status, response.text
+        assert response.json()["error"]["code"] == expected_code
+        _assert_no_s45_leaks(response.text)
+    for record in caplog.records:
+        _assert_no_s45_leaks(record.getMessage())
+
+
+@pytest.mark.parametrize("misconfiguration", ["unknown_kid", "wrong_secret"])
+def test_actor_claim_rejections_fail_closed_with_503(s45_gateway_env, monkeypatch, caplog, misconfiguration) -> None:
+    """Claims rejected by PostgreSQL (formerly HTTP 500) return 503 ACTOR_CLAIM_REJECTED and write nothing."""
+    env = s45_gateway_env
+    if misconfiguration == "unknown_kid":
+        monkeypatch.setattr(settings, "ACTOR_CLAIM_ACTIVE_KID", "s45-unknown-kid")
+    else:
+        monkeypatch.setattr(settings, "ACTOR_CLAIM_SECRET_KEY", "s45-wrong-secret-" + uuid.uuid4().hex + uuid.uuid4().hex)
+
+    with caplog.at_level("DEBUG"):
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/admin/assignments",
+                headers=env["headers"](env["admin_id"], "administrator"),
+                json={"clinician_id": env["clinician_id"], "patient_id": env["patient_id"]},
+            )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "ACTOR_CLAIM_REJECTED"
+    _assert_no_s45_leaks(response.text)
+    for record in caplog.records:
+        _assert_no_s45_leaks(record.getMessage())
+    (active_count,) = _superuser_rows(
+        "SELECT count(*) FROM public.clinician_patient_assignments WHERE clinician_id = %s AND revoked_at IS NULL",
+        (env["clinician_id"],),
+    )[0]
+    assert active_count == 0

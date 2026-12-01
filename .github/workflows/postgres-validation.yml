@@ -98,7 +98,7 @@ jobs:
           ENVIRONMENT: testing
           ACTOR_CLAIM_SECRET_KEY: phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert
         run: |
-          pytest backend/tests/test_health.py backend/tests/test_auth.py backend/tests/test_rbac.py backend/tests/test_alerts.py backend/tests/test_measurements.py backend/tests/test_patients.py backend/tests/test_predictions.py -v
+          pytest backend/tests/test_health.py backend/tests/test_auth.py backend/tests/test_rbac.py backend/tests/test_alerts.py backend/tests/test_measurements.py backend/tests/test_patients.py backend/tests/test_predictions.py backend/tests/test_config_security.py backend/tests/test_dev_token_security.py backend/tests/test_db_errors.py -v
 
       - name: Capture PostgreSQL Container Logs (Diagnostics)
         if: always()

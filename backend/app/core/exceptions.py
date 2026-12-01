@@ -7,6 +7,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.app.core.db_errors import is_database_error, log_database_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -86,7 +88,11 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.error(f"Unhandled error on {request.method} {request.url.path}: {exc}", exc_info=True)
+        if is_database_error(exc):
+            # Database errors embed SQL text and bound parameters; log only safe diagnostics.
+            log_database_error(logger, "unhandled_request", exc, method=request.method, path=request.url.path)
+        else:
+            logger.error(f"Unhandled error on {request.method} {request.url.path}: {exc}", exc_info=True)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
