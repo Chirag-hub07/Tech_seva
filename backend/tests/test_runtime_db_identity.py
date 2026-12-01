@@ -25,13 +25,18 @@ from backend.tests.conftest import make_jwt
 TEST_DB_URL = os.environ.get("TEST_DATABASE_URL")
 TEST_BACKEND_URL = os.environ.get("TEST_BACKEND_ROLE_URL")
 ALLOW_LOCAL_PG = os.environ.get("ALLOW_LOCAL_PG_TESTS") == "1"
-PHASE_4C_MIGRATION = (
-    Path(__file__).resolve().parents[2]
-    / "database"
-    / "migrations"
-    / "phase_4c"
-    / "20261129_000_create_admin_user_directory_gateway.sql"
+MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "database" / "migrations"
+PHASE_4C_DIR = MIGRATIONS_DIR / "phase_4c"
+PHASE_3B_SECURITY_DEFINER_MIGRATION = (
+    MIGRATIONS_DIR / "phase_3b" / "20261125_003_create_security_definer_functions.sql"
 )
+LEGACY_REVOKE_MIGRATION = PHASE_4C_DIR / "20261201_001_drop_legacy_revoke_patient_assignment_overload.sql"
+
+# Phase 4C migrations, applied in filename (timestamp) order after Phase 3B and Phase 3C.
+PHASE_4C_MIGRATIONS = sorted(PHASE_4C_DIR.glob("*.sql"))
+
+LEGACY_REVOKE_SIGNATURE = "public.revoke_patient_assignment(bigint, uuid, character varying, character varying)"
+PROTECTED_REVOKE_SIGNATURE = "public.revoke_patient_assignment(bigint, character varying, character varying)"
 
 
 def _is_local_pg(url: str | None) -> bool:
@@ -48,14 +53,18 @@ PG_READY = bool(
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _apply_phase_4c_migration():
-    if not PG_READY:
-        return
-    sql_text = PHASE_4C_MIGRATION.read_text(encoding="utf-8")
+def _apply_migration_file(path: Path) -> None:
     with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.execute(sql_text)
+            cur.execute(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _apply_phase_4c_migrations():
+    if not PG_READY:
+        return
+    for migration in PHASE_4C_MIGRATIONS:
+        _apply_migration_file(migration)
 
 
 @pytest.fixture(autouse=True)
@@ -301,3 +310,218 @@ def test_admin_user_directory_rejects_banned_deleted_and_demoted_admins(monkeypa
         r_demoted = client.get("/api/v1/admin/users", headers={"Authorization": f"Bearer {demoted_jwt}"})
         assert r_demoted.status_code == 403
         assert r_demoted.json()["error"]["code"] == "ROLE_DEMOTED"
+
+
+# ==============================================================================
+# SEC-02: Legacy claimless revoke_patient_assignment overload removed (Phase 4C)
+# ==============================================================================
+
+
+def _superuser_rows(sql: str, params: tuple = ()) -> list:
+    with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+
+def _revoke_overloads() -> list:
+    return [
+        row[0]
+        for row in _superuser_rows(
+            """
+            SELECT p.oid::regprocedure::text
+            FROM pg_catalog.pg_proc p
+            WHERE p.proname = 'revoke_patient_assignment'
+              AND p.pronamespace = 'public'::regnamespace
+            ORDER BY 1
+            """
+        )
+    ]
+
+
+def test_phase_4c_migrations_applied_in_timestamp_order() -> None:
+    names = [m.name for m in PHASE_4C_MIGRATIONS]
+    assert names == sorted(names)
+    assert names.index("20261129_000_create_admin_user_directory_gateway.sql") < names.index(
+        LEGACY_REVOKE_MIGRATION.name
+    )
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_legacy_revoke_overload_no_longer_exists() -> None:
+    (row,) = _superuser_rows(
+        "SELECT pg_catalog.to_regprocedure(%s) IS NULL, pg_catalog.to_regprocedure(%s) IS NOT NULL",
+        (LEGACY_REVOKE_SIGNATURE, PROTECTED_REVOKE_SIGNATURE),
+    )
+    assert row == (True, True)
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_revoke_patient_assignment_overload_allowlist() -> None:
+    """Exactly one overload exists: the protected, SECURITY DEFINER, postgres-owned 3-argument gateway."""
+    assert _revoke_overloads() == [
+        "revoke_patient_assignment(bigint,character varying,character varying)"
+    ]
+    (row,) = _superuser_rows(
+        """
+        SELECT p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner), p.proconfig
+        FROM pg_catalog.pg_proc p
+        WHERE p.oid = pg_catalog.to_regprocedure(%s)
+        """,
+        (PROTECTED_REVOKE_SIGNATURE,),
+    )
+    is_security_definer, owner, proconfig = row
+    assert is_security_definer is True
+    assert owner == "postgres"
+    assert "search_path=pg_catalog, pg_temp" in (proconfig or [])
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_protected_revoke_overload_privileges() -> None:
+    """exacerbalert_backend may execute the protected overload; PUBLIC, anon and authenticated may not."""
+    (backend_exec,) = _superuser_rows(
+        "SELECT pg_catalog.has_function_privilege('exacerbalert_backend', pg_catalog.to_regprocedure(%s), 'EXECUTE')",
+        (PROTECTED_REVOKE_SIGNATURE,),
+    )[0]
+    assert backend_exec is True
+
+    public_grants = _superuser_rows(
+        """
+        SELECT a.privilege_type
+        FROM pg_catalog.pg_proc p, LATERAL pg_catalog.aclexplode(p.proacl) a
+        WHERE p.oid = pg_catalog.to_regprocedure(%s)
+          AND a.grantee = 0
+        """,
+        (PROTECTED_REVOKE_SIGNATURE,),
+    )
+    assert public_grants == []
+
+    for browser_role in ("anon", "authenticated"):
+        rows = _superuser_rows(
+            """
+            SELECT pg_catalog.has_function_privilege(r.rolname, pg_catalog.to_regprocedure(%s), 'EXECUTE')
+            FROM pg_catalog.pg_roles r
+            WHERE r.rolname = %s
+            """,
+            (PROTECTED_REVOKE_SIGNATURE, browser_role),
+        )
+        if rows:  # role exists (always on Supabase; created by the Phase 3B test fixture)
+            assert rows[0][0] is False
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        (
+            "SELECT * FROM public.revoke_patient_assignment(%s::bigint, %s::uuid, %s::varchar, %s::varchar)",
+            (1, "00000000-0000-0000-0000-000000000000", "127.0.0.1", "pytest-agent"),
+        ),
+        (
+            "SELECT * FROM public.revoke_patient_assignment(%s, %s, %s, %s)",
+            (1, "00000000-0000-0000-0000-000000000000", "127.0.0.1", "pytest-agent"),
+        ),
+        (
+            "SELECT * FROM public.revoke_patient_assignment(%s::bigint, %s::uuid)",
+            (1, "00000000-0000-0000-0000-000000000000"),
+        ),
+    ],
+    ids=["explicit-legacy-signature", "untyped-four-arguments", "explicit-uuid-two-arguments"],
+)
+def test_backend_role_cannot_call_legacy_overload(sql: str, params: tuple) -> None:
+    """Regression (SEC-02): the claimless legacy signature is no longer callable by exacerbalert_backend."""
+    with psycopg.connect(TEST_BACKEND_URL, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg.errors.UndefinedFunction) as exc:
+                cur.execute(sql, params)
+    assert exc.value.sqlstate == "42883"
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_legacy_two_argument_call_pattern_cannot_revoke_without_claim() -> None:
+    """The legacy (assignment_id, revoking_admin_uuid) call now reaches only the protected gateway,
+    which rejects it for lacking an actor claim, and the assignment stays active."""
+    clinician_id = str(uuid.uuid4())
+    admin_id = str(uuid.uuid4())
+    patient_id = 91002
+
+    with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO auth.users (id, email, raw_app_meta_data)
+                VALUES (%s, %s, '{"role": "clinician"}'::jsonb), (%s, %s, '{"role": "administrator"}'::jsonb)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (clinician_id, f"sec02-clin-{clinician_id[:8]}@test.org", admin_id, f"sec02-admin-{admin_id[:8]}@test.org"),
+            )
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'patients'
+                  AND column_name IN ('participant_id', 'patient_code')
+                LIMIT 1
+                """
+            )
+            code_col = (cur.fetchone() or ("patient_code",))[0]
+            cur.execute(
+                f"INSERT INTO public.patients (id, {code_col}) OVERRIDING SYSTEM VALUE VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING",
+                (patient_id, f"SEC02-{patient_id}"),
+            )
+            cur.execute(
+                """
+                INSERT INTO public.clinician_patient_assignments (clinician_id, patient_id, assigned_by)
+                VALUES (%s, %s, %s) RETURNING id
+                """,
+                (clinician_id, patient_id, admin_id),
+            )
+            assignment_id = cur.fetchone()[0]
+
+    with psycopg.connect(TEST_BACKEND_URL, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg.errors.InvalidAuthorizationSpecification) as exc:
+                cur.execute("SELECT * FROM public.revoke_patient_assignment(%s, %s);", (assignment_id, admin_id))
+    assert exc.value.sqlstate == "28000"
+    assert "NO_ACTOR_CLAIM" in str(exc.value)
+
+    (revoked_at, revoked_by) = _superuser_rows(
+        "SELECT revoked_at, revoked_by FROM public.clinician_patient_assignments WHERE id = %s",
+        (assignment_id,),
+    )[0]
+    assert revoked_at is None and revoked_by is None
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_legacy_revoke_migration_is_idempotent() -> None:
+    _apply_migration_file(LEGACY_REVOKE_MIGRATION)
+    _apply_migration_file(LEGACY_REVOKE_MIGRATION)
+    assert _revoke_overloads() == [
+        "revoke_patient_assignment(bigint,character varying,character varying)"
+    ]
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_migration_removes_legacy_overload_recreated_by_phase_3b() -> None:
+    """Reproduce the vulnerable pre-S3 state from the real Phase 3B migration, then prove the fix removes it."""
+    try:
+        _apply_migration_file(PHASE_3B_SECURITY_DEFINER_MIGRATION)
+        (legacy_exists, legacy_backend_exec) = _superuser_rows(
+            """
+            SELECT pg_catalog.to_regprocedure(%s) IS NOT NULL,
+                   pg_catalog.has_function_privilege('exacerbalert_backend', %s, 'EXECUTE')
+            """,
+            (LEGACY_REVOKE_SIGNATURE, LEGACY_REVOKE_SIGNATURE),
+        )[0]
+        assert legacy_exists is True and legacy_backend_exec is True  # vulnerable state reproduced
+    finally:
+        _apply_migration_file(LEGACY_REVOKE_MIGRATION)
+
+    assert _revoke_overloads() == [
+        "revoke_patient_assignment(bigint,character varying,character varying)"
+    ]
+    (protected_exec,) = _superuser_rows(
+        "SELECT pg_catalog.has_function_privilege('exacerbalert_backend', pg_catalog.to_regprocedure(%s), 'EXECUTE')",
+        (PROTECTED_REVOKE_SIGNATURE,),
+    )[0]
+    assert protected_exec is True
