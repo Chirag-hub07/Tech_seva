@@ -1,13 +1,23 @@
 """Application configuration management using Pydantic Settings."""
 
+import hmac
 import json
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 ROOT_DIR = BACKEND_DIR.parent
+
+# Permitted runtime environments. Any other value fails settings validation.
+ALLOWED_ENVIRONMENTS = ("development", "testing", "staging", "production")
+EnvironmentName = Literal["development", "testing", "staging", "production"]
+
+# Publicly known actor-claim secret committed for automated test suites and CI.
+# It is NOT a secret: it is only ever permitted when ENVIRONMENT=testing and is
+# explicitly rejected in every other environment.
+TESTING_ONLY_ACTOR_CLAIM_SECRET = "phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert"
 
 
 class Settings(BaseSettings):
@@ -17,7 +27,13 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "ExacerbAlert Monitoring API"
     VERSION: str = "1.0.0"
     API_V1_PREFIX: str = "/api/v1"
-    ENVIRONMENT: str = Field(default="development", description="Runtime environment: development, staging, production")
+    ENVIRONMENT: EnvironmentName = Field(
+        default="production",
+        description=(
+            "Runtime environment: development, testing, staging, production. "
+            "Defaults to production (fail-closed) when unset."
+        ),
+    )
 
     # Server Configuration
     HOST: str = "0.0.0.0"
@@ -102,19 +118,43 @@ class Settings(BaseSettings):
         description="Enforce database actor claims on write operations",
     )
 
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def normalize_environment(cls, value: Any) -> Any:
+        """Normalize surrounding whitespace and letter case before strict allow-list validation."""
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @model_validator(mode="after")
     def validate_actor_claim_configuration(self) -> "Settings":
         """Validate HMAC-SHA256 actor claim configuration and enforce fail-closed security."""
+        is_testing = self.ENVIRONMENT == "testing"
+
+        # The committed testing-only secret is public knowledge; reject it everywhere except testing,
+        # regardless of ACTOR_CLAIM_ENABLED, so it can never sign claims in a real deployment.
+        configured_secret = self.ACTOR_CLAIM_SECRET_KEY
+        if configured_secret and not is_testing and hmac.compare_digest(
+            configured_secret.strip().encode("utf-8"),
+            TESTING_ONLY_ACTOR_CLAIM_SECRET.encode("utf-8"),
+        ):
+            raise ValueError(
+                "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY is the publicly known testing-only secret, "
+                f"which is permitted only when ENVIRONMENT=testing (current ENVIRONMENT={self.ENVIRONMENT})."
+            )
+
         if self.ACTOR_CLAIM_ENABLED:
-            secret = self.ACTOR_CLAIM_SECRET_KEY
-            # If secret is unset, allow safe ephemeral test secret ONLY in testing/development environments
+            secret = configured_secret
+            # If secret is unset, the testing-only fallback secret is permitted ONLY when ENVIRONMENT=testing
             if not secret:
-                if self.ENVIRONMENT in ("testing", "test", "development"):
-                    secret = "phase3c-test-secret-must-be-at-least-32-chars-long-exacerbalert"
+                if is_testing:
+                    secret = TESTING_ONLY_ACTOR_CLAIM_SECRET
                     object.__setattr__(self, "ACTOR_CLAIM_SECRET_KEY", secret)
                 else:
                     raise ValueError(
-                        "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY must be configured via environment variable when ACTOR_CLAIM_ENABLED is true."
+                        "CRITICAL SECURITY FAILURE: ACTOR_CLAIM_SECRET_KEY must be configured via environment variable "
+                        f"when ACTOR_CLAIM_ENABLED is true (current ENVIRONMENT={self.ENVIRONMENT}; "
+                        "the testing-only fallback secret is permitted only when ENVIRONMENT=testing)."
                     )
 
             if len(secret.encode("utf-8")) < 32:
@@ -173,6 +213,8 @@ class Settings(BaseSettings):
         ),
         env_file_encoding="utf-8",
         extra="ignore",
+        # Never echo raw settings input (e.g. ACTOR_CLAIM_SECRET_KEY, DATABASE_URL) in validation errors.
+        hide_input_in_errors=True,
     )
 
 
