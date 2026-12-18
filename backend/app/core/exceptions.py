@@ -3,11 +3,17 @@
 import logging
 from typing import Any, Dict, Optional
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.app.core.db_errors import is_database_error, log_database_error
+
 logger = logging.getLogger(__name__)
+
+# Starlette renamed HTTP_422_UNPROCESSABLE_ENTITY to HTTP_422_UNPROCESSABLE_CONTENT; support both versions.
+HTTP_422_STATUS = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 
 class AppException(Exception):
@@ -72,21 +78,31 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-        logger.info(f"Validation error on {request.method} {request.url.path}: {exc.errors()}")
+        errors = exc.errors()
+        # Log only error locations and types: never the submitted values (which may contain credentials).
+        safe_summary = [
+            {"loc": list(err.get("loc", ())), "type": err.get("type")} for err in errors if isinstance(err, dict)
+        ]
+        logger.info(f"Validation error on {request.method} {request.url.path}: {safe_summary}")
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=HTTP_422_STATUS,
             content={
                 "error": {
                     "code": "VALIDATION_ERROR",
                     "message": "Request payload validation failed.",
-                    "details": exc.errors(),
+                    # jsonable_encoder renders non-JSON values (e.g. ValueError objects in "ctx") safely.
+                    "details": jsonable_encoder(errors),
                 }
             },
         )
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.error(f"Unhandled error on {request.method} {request.url.path}: {exc}", exc_info=True)
+        if is_database_error(exc):
+            # Database errors embed SQL text and bound parameters; log only safe diagnostics.
+            log_database_error(logger, "unhandled_request", exc, method=request.method, path=request.url.path)
+        else:
+            logger.error(f"Unhandled error on {request.method} {request.url.path}: {exc}", exc_info=True)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={

@@ -924,13 +924,51 @@ def test_vector_18_immediate_role_revocation_admin_route(monkeypatch):
 
 
 def test_vector_19_immediate_permission_revocation():
-    """Vector 19: Revoking patient access permission denies access without token refresh."""
-    from backend.app.schemas.auth import AuthenticatedUser, UserRole
+    """Vector 19: Revoking patient access permission denies access without token refresh.
+
+    Access is decided by the authoritative clinician_patient_assignments table (isolated SQLite session,
+    ENVIRONMENT=testing), never by patient IDs embedded in the token.
+    """
+    from datetime import datetime, timezone
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
     from backend.app.core.auth import verify_patient_access
-    user = AuthenticatedUser(id="doc-revoked", email="doc@test.org", role=UserRole.CLINICIAN, patient_ids=["1", "2"])
-    verify_patient_access(1, user)
-    with pytest.raises(Exception):
-        verify_patient_access(3, user)
+    from backend.app.models import ClinicianPatientAssignment
+    from backend.app.schemas.auth import AuthenticatedUser, UserRole
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    ClinicianPatientAssignment.__table__.create(bind=engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        assignment = ClinicianPatientAssignment(clinician_id="doc-revoked", patient_id=1, assigned_by="admin-1")
+        session.add(assignment)
+        session.commit()
+
+        # Token still lists patients 1, 2 and 3; only the authoritative assignment table matters.
+        user = AuthenticatedUser(id="doc-revoked", email="doc@test.org", role=UserRole.CLINICIAN, patient_ids=["1", "2", "3"])
+        verify_patient_access(1, user, db=session)
+        with pytest.raises(HTTPException) as exc_unassigned:
+            verify_patient_access(3, user, db=session)
+        assert exc_unassigned.value.status_code == 403
+
+        # Revoke the assignment: the SAME token is denied immediately, without any token refresh.
+        assignment.revoked_at = datetime.now(timezone.utc)
+        assignment.revoked_by = "admin-1"
+        session.commit()
+        with pytest.raises(HTTPException) as exc_revoked:
+            verify_patient_access(1, user, db=session)
+        assert exc_revoked.value.status_code == 403
+        assert exc_revoked.value.detail["code"] == "FORBIDDEN_PATIENT_ACCESS"
+
+        # Without a database session, access fails closed (no token-claim fallback in any environment).
+        with pytest.raises(HTTPException) as exc_no_db:
+            verify_patient_access(1, user)
+        assert exc_no_db.value.status_code == 503
+    finally:
+        session.close()
+        engine.dispose()
 
 
 def test_vector_20_immediate_account_disablement(monkeypatch):

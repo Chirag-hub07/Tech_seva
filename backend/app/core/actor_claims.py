@@ -37,6 +37,10 @@ def base64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data.encode("ascii"))
 
 
+class ActorClaimConfigurationError(RuntimeError):
+    """Raised when an actor claim cannot be issued because no signing secret is configured (fail closed)."""
+
+
 def issue_actor_claim(
     actor_id: Union[str, uuid.UUID],
     role: str,
@@ -69,6 +73,11 @@ def issue_actor_claim(
         Canonical 3-part token: header_b64.payload_b64.sig_b64
     """
     secret = custom_secret if custom_secret is not None else settings.ACTOR_CLAIM_SECRET_KEY
+    if not secret:
+        # Never proceed to a write without a signing secret (e.g. ACTOR_CLAIM_ENABLED=false in testing).
+        raise ActorClaimConfigurationError(
+            "Actor claim signing secret is not configured; refusing to issue an actor claim."
+        )
     if isinstance(secret, str):
         secret_bytes = secret.encode("utf-8")
     else:

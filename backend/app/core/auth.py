@@ -1,6 +1,7 @@
 """Supabase JWT authentication and role-based access control (RBAC) engine."""
 
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Union
 import jwt
@@ -11,10 +12,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from sqlalchemy.orm import Session
 from backend.app.config import settings
-from backend.app.database import get_db
+from backend.app.core.db_errors import log_database_error
+from backend.app.database import get_db, is_test_database_fallback_allowed
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
 
 logger = logging.getLogger("backend.app.auth")
+
+# Key identifier of the in-process development signing key (created lazily, only under explicit opt-in).
+DEV_TOKEN_KID = "dev-ec-kid-01"
 
 oauth2_bearer = HTTPBearer(
     auto_error=False,
@@ -67,6 +72,14 @@ class SupabaseJWTVerifier:
         """Clear test keys after testing."""
         self._test_signing_keys.clear()
 
+    def unregister_test_key(self, kid: str) -> None:
+        """Remove a single registered test key if present."""
+        self._test_signing_keys.pop(kid, None)
+
+    def has_registered_key(self, kid: str) -> bool:
+        """Return True if a test/development key is registered under the given kid."""
+        return kid in self._test_signing_keys
+
     def get_signing_key(self, token: str) -> Any:
         """Retrieve signing key matching the token's kid header, supporting rotation."""
         try:
@@ -85,6 +98,16 @@ class SupabaseJWTVerifier:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=f"Unsupported signing algorithm '{alg}'. Permitted: {self.algorithms}",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # The in-process development key is trusted only while development token issuance is explicitly
+        # enabled. Other registered test keys are intentionally NOT tied to ENVIRONMENT (runtime tests use
+        # registered keys with production settings).
+        if kid == DEV_TOKEN_KID and not settings.dev_token_endpoint_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Unable to find cryptographic signing key for key ID '{kid}'.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
@@ -274,11 +297,65 @@ class SupabaseJWTVerifier:
 # Global verifier instance
 jwt_verifier = SupabaseJWTVerifier()
 
-# Register local development ES256 key for testing and interactive local usage
-_DEV_PRIVATE_KEY = ec.generate_private_key(ec.SECP256R1())
-_DEV_PUBLIC_KEY = _DEV_PRIVATE_KEY.public_key()
-_DEV_KID = "dev-ec-kid-01"
-jwt_verifier.register_test_key(_DEV_KID, _DEV_PUBLIC_KEY)
+
+class DevTokenUnavailableError(RuntimeError):
+    """Raised when development token issuance is disabled or its signing key is unavailable/invalid."""
+
+
+# Local development ES256 signing key. NOT created or registered at import time: it is generated lazily
+# on first use, and only while settings.dev_token_endpoint_active is true
+# (ENVIRONMENT=development and DEV_TOKEN_ENDPOINT_ENABLED=true).
+_dev_private_key: Optional[ec.EllipticCurvePrivateKey] = None
+_dev_key_lock = threading.Lock()
+
+
+def _generate_dev_private_key() -> Any:
+    """Generate an ephemeral, in-process EC P-256 development signing key."""
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def _is_valid_dev_private_key(key: Any) -> bool:
+    return isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)
+
+
+def get_dev_signing_key() -> ec.EllipticCurvePrivateKey:
+    """Return the development signing key, creating and registering it only under the explicit opt-in.
+
+    Raises DevTokenUnavailableError (fail closed) when development token issuance is not enabled, or when
+    the key cannot be generated, is invalid, or is no longer registered with the verifier.
+    """
+    global _dev_private_key
+    if not settings.dev_token_endpoint_active:
+        raise DevTokenUnavailableError("Development token issuance is disabled.")
+
+    with _dev_key_lock:
+        if _dev_private_key is None:
+            try:
+                candidate = _generate_dev_private_key()
+            except Exception as exc:
+                logger.error("Development signing key generation failed.")
+                raise DevTokenUnavailableError("Development signing key could not be generated.") from exc
+            if not _is_valid_dev_private_key(candidate):
+                logger.error("Development signing key generation returned an invalid key.")
+                raise DevTokenUnavailableError("Development signing key is invalid.")
+            _dev_private_key = candidate
+            jwt_verifier.register_test_key(DEV_TOKEN_KID, candidate.public_key())
+
+        key = _dev_private_key
+        if not _is_valid_dev_private_key(key):
+            raise DevTokenUnavailableError("Development signing key is invalid.")
+        if not jwt_verifier.has_registered_key(DEV_TOKEN_KID):
+            # Tokens signed with an unregistered key could never be verified; refuse to issue them.
+            raise DevTokenUnavailableError("Development signing key is not registered with the verifier.")
+        return key
+
+
+def reset_dev_signing_key() -> None:
+    """Discard the development signing key and remove it from the verifier (used by tests)."""
+    global _dev_private_key
+    with _dev_key_lock:
+        _dev_private_key = None
+        jwt_verifier.unregister_test_key(DEV_TOKEN_KID)
 
 
 def create_dev_token(
@@ -288,7 +365,12 @@ def create_dev_token(
     patient_ids: Optional[List[str]] = None,
     expires_in_seconds: int = 3600,
 ) -> str:
-    """Generate a cryptographically valid ES256 Supabase JWT for local dev/testing."""
+    """Generate a cryptographically valid ES256 Supabase JWT for local development only.
+
+    Requires ENVIRONMENT=development and DEV_TOKEN_ENDPOINT_ENABLED=true; otherwise raises
+    DevTokenUnavailableError.
+    """
+    signing_key = get_dev_signing_key()
     now = int(time.time())
     resolved_patients = (
         patient_ids
@@ -310,7 +392,7 @@ def create_dev_token(
         },
         "user_metadata": {},
     }
-    return jwt.encode(payload, _DEV_PRIVATE_KEY, algorithm="ES256", headers={"kid": _DEV_KID})
+    return jwt.encode(payload, signing_key, algorithm="ES256", headers={"kid": DEV_TOKEN_KID})
 
 
 async def get_current_user(
@@ -401,10 +483,14 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
                 }
             return None
         except Exception as exc:
-            logger.error(f"Authoritative status lookup failed on PostgreSQL for user {user_id}: {exc}")
+            log_database_error(logger, "authoritative_status_lookup", exc, user_id=user_id)
             raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
-    # SQLite test fixture path
+    # SQLite test fixture path: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+    if not is_test_database_fallback_allowed(db):
+        logger.error("Refusing non-PostgreSQL authoritative status lookup outside the SQLite testing environment.")
+        raise AuthoritativeStatusError("Authoritative account status requires the PostgreSQL database.")
+
     try:
         has_auth_table = db.execute(
             text("SELECT 1 FROM auth.sqlite_master WHERE type='table' AND name='users'")
@@ -414,7 +500,7 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
         msg = str(exc).lower()
         if settings.ENVIRONMENT == "testing" and ("no such table" in msg or "no such schema" in msg or "auth.sqlite_master" in msg):
             return _NO_AUTH_SCHEMA_SENTINEL
-        logger.error(f"Authoritative status schema check failed for user {user_id}: {exc}")
+        log_database_error(logger, "authoritative_status_schema_check", exc, user_id=user_id)
         raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
     if not has_auth_table:
@@ -443,7 +529,7 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
             }
         return None
     except Exception as exc:
-        logger.error(f"Authoritative status lookup failed for user {user_id}: {exc}")
+        log_database_error(logger, "authoritative_status_lookup_test_directory", exc, user_id=user_id)
         raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
 
@@ -478,15 +564,14 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
             )
 
         if db is None:
-            if settings.ENVIRONMENT != "testing":
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "AUTH_STATUS_UNAVAILABLE",
-                        "message": "Authoritative account status verification is unavailable.",
-                    },
-                )
-            return current_user
+            # No database session: fail closed in every environment (no token-only testing shortcut).
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "AUTH_STATUS_UNAVAILABLE",
+                    "message": "Authoritative account status verification is unavailable.",
+                },
+            )
 
         try:
             user_status = get_authoritative_user_status(current_user.id, db)
@@ -530,14 +615,20 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
                         banned_until = datetime.strptime(banned_until.split(".")[0], "%Y-%m-%d %H:%M:%S")
                     except Exception:
                         pass
-            if hasattr(banned_until, "tzinfo"):
-                if banned_until.tzinfo is None:
-                    banned_until = banned_until.replace(tzinfo=timezone.utc)
-                if banned_until > now:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
-                    )
+            if not isinstance(banned_until, datetime):
+                # Unparseable ban timestamp: fail closed rather than silently ignoring the ban.
+                logger.error(f"Unparseable banned_until value for user {current_user.id}; denying access.")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
+                )
+            if banned_until.tzinfo is None:
+                banned_until = banned_until.replace(tzinfo=timezone.utc)
+            if banned_until > now:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
+                )
 
         # Check authoritative role (detect demotion or missing role)
         db_role_str = user_status.get("role")
@@ -618,9 +709,12 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.error(f"PostgreSQL active assignment check failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignment_check", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to verify patient assignment.") from exc
     else:
+        # Test-only fallback: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+        if not is_test_database_fallback_allowed(db):
+            raise AssignmentLookupError("Patient assignment verification requires the PostgreSQL database.")
         query = text("""
             SELECT 1 FROM clinician_patient_assignments
             WHERE clinician_id = :cid
@@ -632,7 +726,7 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             row = db.execute(query, {"cid": user_id, "pid": pid}).fetchone()
             return row is not None
         except Exception as exc:
-            logger.error(f"Active assignment check failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignment_check_test_directory", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to verify patient assignment.") from exc
 
 
@@ -666,9 +760,12 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.error(f"PostgreSQL active assignments query failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignments_query", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
     else:
+        # Test-only fallback: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+        if not is_test_database_fallback_allowed(db):
+            raise AssignmentLookupError("Patient assignment lookup requires the PostgreSQL database.")
         query = text("""
             SELECT patient_id FROM clinician_patient_assignments
             WHERE clinician_id = :cid
@@ -679,7 +776,7 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             rows = db.execute(query, {"cid": user_id}).fetchall()
             return [int(r[0]) for r in rows]
         except Exception as exc:
-            logger.error(f"Active assignments query failed for user {user_id}: {exc}")
+            log_database_error(logger, "active_assignments_query_test_directory", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
 
 
@@ -694,14 +791,13 @@ def verify_patient_access(
     - Clinicians: When db is provided, verifies active assignment directly against
       clinician_patient_assignments (WHERE revoked_at IS NULL).
       Denies access immediately (HTTP 403 FORBIDDEN_PATIENT_ACCESS) if assignment is missing or revoked.
-      When db is None, falls back to token claims (user.can_access_patient).
     - Administrators: Least privilege enforced. Clinical data access is NOT granted
       automatically. If db is provided, requires active assignment in clinician_patient_assignments.
       If unauthorized, raises HTTP 403 FORBIDDEN_CLINICAL_ACCESS.
-      When db is None, falls back to token claims.
+    - No database session: fails closed with HTTP 503 in every environment (token claims are never trusted).
     - Other/unassigned roles: Denied with HTTP 403 FORBIDDEN_UNASSIGNED_ROLE.
     """
-    if db is None and settings.ENVIRONMENT != "testing":
+    if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -726,15 +822,6 @@ def verify_patient_access(
                         "message": f"Access denied. Clinician is not authorized to access records for patient {patient_id}.",
                     },
                 )
-        else:
-            if not user.can_access_patient(patient_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "FORBIDDEN_PATIENT_ACCESS",
-                        "message": f"Access denied. Clinician is not authorized to access records for patient {patient_id}.",
-                    },
-                )
     elif user.role == UserRole.ADMINISTRATOR:
         if db is not None:
             try:
@@ -745,15 +832,6 @@ def verify_patient_access(
                     detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
                 ) from exc
             if not is_assigned:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "FORBIDDEN_CLINICAL_ACCESS",
-                        "message": "Access denied. Administrator role does not grant clinical data access without explicit patient assignment.",
-                    },
-                )
-        else:
-            if not user.can_access_patient(patient_id):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={

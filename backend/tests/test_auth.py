@@ -173,17 +173,15 @@ def test_key_rotation_support(raw_client: TestClient, mock_db_session):
 
 
 def test_direct_token_endpoint_disabled_in_production(raw_client: TestClient, monkeypatch: pytest.MonkeyPatch):
-    """SECURITY TEST: Direct token issuance endpoint must return 403 outside dev/test environments."""
+    """SECURITY TEST: Direct token issuance endpoint is hidden (404) outside the development opt-in."""
     from backend.app.api.routes import auth
     monkeypatch.setattr(auth.settings, "ENVIRONMENT", "production")
     response = raw_client.post(
         "/api/v1/auth/token",
         json={"email": "attacker@evil.com", "role": "administrator"},
     )
-    assert response.status_code == status.HTTP_403_FORBIDDEN
-    data = response.json()
-    msg = data.get("error", {}).get("message") or data.get("detail", "")
-    assert "Direct token issuance endpoint is disabled" in msg
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert "access_token" not in response.text
 
 
 def test_demo_secret_token_rejected_by_live_endpoints(raw_client: TestClient):

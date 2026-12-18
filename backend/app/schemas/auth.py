@@ -3,7 +3,8 @@
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
-from pydantic import BaseModel, Field
+import uuid
+from pydantic import BaseModel, Field, field_validator
 
 
 class UserRole(str, Enum):
@@ -71,7 +72,16 @@ class PatientAssignmentCreateRequest(BaseModel):
     """Request payload for creating a clinician-patient assignment."""
 
     clinician_id: str = Field(..., description="Target clinician user UUID")
-    patient_id: int = Field(..., description="Target patient ID")
+    patient_id: int = Field(..., gt=0, description="Target patient ID")
+
+    @field_validator("clinician_id")
+    @classmethod
+    def validate_clinician_uuid(cls, value: str) -> str:
+        """Require a well-formed UUID and normalize it to canonical lower-case form."""
+        try:
+            return str(uuid.UUID(str(value).strip()))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ValueError("clinician_id must be a valid UUID") from exc
 
 
 class PatientAssignmentResponse(BaseModel):
