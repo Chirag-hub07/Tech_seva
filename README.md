@@ -817,6 +817,21 @@ The backend must use the same feature definitions and preprocessing logic as the
 
 The final API contracts should be established collaboratively between the backend and ML developers.
 
+### Current implementation
+
+The FastAPI backend (`backend/`) currently provides:
+
+- Read APIs for patients, sensor measurements (latest and history), predictions and alerts, used by the frontend.
+- Supabase JWT authentication, re-verified against `auth.users` on every request.
+- Role-based access control (clinician, administrator) and per-patient authorization through clinician-patient assignments.
+- Administrator APIs for the user directory, role changes and clinician-patient assignments.
+- Alert acknowledgement by assigned clinicians.
+- Database-enforced write protection: every write goes through a protected PostgreSQL function that verifies a short-lived, single-use actor claim and records an audit event.
+
+Model inference, prediction storage and alert generation are not implemented yet. They depend on the final trained model and on agreed risk-tier and alert definitions.
+
+Setup, configuration, migrations, endpoints and the security model are documented in [`backend/README.md`](backend/README.md).
+
 ---
 
 # 14. Frontend Development
@@ -1102,10 +1117,10 @@ The following table summarizes the project's current development stage.
 | Supabase database schema | Completed |
 | Core database data import | Completed |
 | Database validation | Completed |
-| ML model development | Pending / In progress |
+| ML model development | Pipeline implemented and tested on synthetic data; training on real data not yet run |
 | Model comparison and evaluation | Pending |
 | Final model selection | Pending |
-| Backend implementation | In progress |
+| Backend implementation | Read APIs, authentication, RBAC and protected writes completed; prediction ingestion pending |
 | Frontend implementation | In progress |
 | ML and backend integration | Pending |
 | Predictions table population | Pending |

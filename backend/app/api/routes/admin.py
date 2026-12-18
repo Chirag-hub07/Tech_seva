@@ -2,16 +2,17 @@
 
 from datetime import datetime, timezone
 import json
+import uuid
 import logging
-from typing import List
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from typing import Annotated, List
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.app.core.actor_claims import issue_actor_claim, set_transaction_actor_claim
 from backend.app.core.auth import get_current_user, require_authoritative_user, require_role
 from backend.app.core.db_errors import GatewayErrorResponse, log_database_error, raise_database_http_error
-from backend.app.database import get_db
+from backend.app.database import get_db, is_test_database_fallback_allowed, require_test_database_fallback
 from backend.app.models import ClinicianPatientAssignment
 from backend.app.schemas.auth import (
     AuthenticatedUser,
@@ -79,6 +80,9 @@ def list_users(
                         created_at=row.created_at,
                     )
                 )
+            # Commit so the claim's single-use JTI consumption persists; a rolled-back read would leave the
+            # same LIST_USERS claim replayable for its remaining lifetime.
+            db.commit()
             return users
         except Exception as exc:
             db.rollback()
@@ -93,9 +97,9 @@ def list_users(
                 ),
             )
 
-    # Isolated SQLite unit-test path: derive patient_ids strictly from clinician_patient_assignments
-    from backend.app.config import settings
-    if settings.ENVIRONMENT != "testing":
+    # Isolated SQLite unit-test path (SQLite AND ENVIRONMENT=testing only): derive patient_ids strictly
+    # from clinician_patient_assignments
+    if not is_test_database_fallback_allowed(db):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Authoritative PostgreSQL user directory is required."},
@@ -161,13 +165,14 @@ def list_users(
     description="Assign an approved application role (clinician or administrator) to a user in app_metadata via signed actor claim.",
 )
 def assign_user_role(
-    user_id: str,
+    user_id: Annotated[uuid.UUID, Path(description="Target user UUID")],
     payload: RoleAssignmentRequest,
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.ADMINISTRATOR)),
     db: Session = Depends(get_db),
 ) -> UserResponse:
     """Update role using database-enforced actor claims and public.update_user_role. Fail-closed on error."""
+    user_id = str(user_id)  # canonical lower-case UUID (validated by FastAPI)
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -217,6 +222,9 @@ def assign_user_role(
                     "ua": user_agent,
                 },
             ).fetchone()
+            if row is None:
+                # The protected gateway must return the affected row; treat anything else as a failure.
+                raise RuntimeError("Protected database gateway returned no row.")
             db.commit()
 
             patient_ids_raw = row.patient_ids or []
@@ -252,6 +260,7 @@ def assign_user_role(
             )
     else:
         # Fallback for SQLite in-memory test environments
+        require_test_database_fallback(db)
         try:
             fetch_query = text("SELECT id, email, raw_app_meta_data, created_at FROM auth.users WHERE id = :uid")
             row = db.execute(fetch_query, {"uid": user_id}).fetchone()
@@ -299,7 +308,7 @@ def assign_user_role(
     description="Deprecated: Patient access is managed strictly via /admin/assignments backed by clinician_patient_assignments.",
 )
 def assign_patient_access(
-    user_id: str,
+    user_id: Annotated[uuid.UUID, Path(description="Target user UUID")],
     payload: PatientAccessAssignmentRequest,
     current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.ADMINISTRATOR)),
     db: Session = Depends(get_db),
@@ -359,6 +368,8 @@ def list_assignments(
                 detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": "Unable to retrieve patient assignments."},
             ) from exc
 
+    # Fallback for SQLite in-memory test environments
+    require_test_database_fallback(db)
     q = db.query(ClinicianPatientAssignment)
     if active_only:
         q = q.filter(ClinicianPatientAssignment.revoked_at.is_(None))
@@ -432,6 +443,9 @@ def create_assignment(
                     "ua": user_agent,
                 },
             ).fetchone()
+            if row is None:
+                # The protected gateway must return the affected row; treat anything else as a failure.
+                raise RuntimeError("Protected database gateway returned no row.")
             db.commit()
             return PatientAssignmentResponse(
                 id=row.id,
@@ -457,6 +471,7 @@ def create_assignment(
             )
     else:
         # Fallback for SQLite in-memory test environments
+        require_test_database_fallback(db)
         cpa = ClinicianPatientAssignment(
             clinician_id=payload.clinician_id,
             patient_id=payload.patient_id,
@@ -484,7 +499,7 @@ def create_assignment(
     description="Revoke an active clinician-patient assignment using database-enforced actor claims.",
 )
 def revoke_assignment(
-    assignment_id: int,
+    assignment_id: Annotated[int, Path(gt=0, description="Assignment identifier")],
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authoritative_user(UserRole.ADMINISTRATOR)),
     db: Session = Depends(get_db),
@@ -519,6 +534,9 @@ def revoke_assignment(
                 query,
                 {"assignment_id": assignment_id, "ip": client_ip, "ua": user_agent},
             ).fetchone()
+            if row is None:
+                # The protected gateway must return the affected row; treat anything else as a failure.
+                raise RuntimeError("Protected database gateway returned no row.")
             db.commit()
             return PatientAssignmentResponse(
                 id=row.id,
@@ -544,6 +562,7 @@ def revoke_assignment(
             )
     else:
         # Fallback for SQLite in-memory test environments
+        require_test_database_fallback(db)
         cpa = db.query(ClinicianPatientAssignment).filter(ClinicianPatientAssignment.id == assignment_id).first()
         if not cpa:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Assignment with ID {assignment_id} not found.")

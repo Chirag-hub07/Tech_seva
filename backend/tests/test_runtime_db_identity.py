@@ -692,3 +692,147 @@ def test_actor_claim_rejections_fail_closed_with_503(s45_gateway_env, monkeypatc
         (env["clinician_id"],),
     )[0]
     assert active_count == 0
+
+
+# ==============================================================================
+# S6 / S7: identity enforced in every environment; PostgreSQL sessions never use test fallbacks
+# ==============================================================================
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_privileged_identity_rejected_even_in_testing_environment(monkeypatch) -> None:
+    """S6: there is no ENVIRONMENT=testing exemption from runtime identity verification."""
+    monkeypatch.setattr(settings, "DATABASE_URL", TEST_DB_URL)  # privileged 'postgres' role
+    monkeypatch.setattr(settings, "ENVIRONMENT", "testing")
+    with pytest.raises(db_module.RuntimeDatabaseIdentityError) as exc:
+        db_module.get_engine()
+    assert "exacerbalert_backend" in str(exc.value)
+    assert db_module._engine is None
+    assert db_module.is_runtime_identity_verified() is False
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_restricted_identity_verified_and_postgres_session_never_uses_test_fallbacks(monkeypatch) -> None:
+    """S6: the restricted role is verified before sessions are served. S7: a real PostgreSQL session is never
+    eligible for test-only fallbacks, even when ENVIRONMENT=testing."""
+    from backend.app.database import get_db, is_test_database_fallback_allowed
+
+    monkeypatch.setattr(settings, "DATABASE_URL", TEST_BACKEND_URL)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "testing")
+    assert db_module.get_engine() is not None
+    assert db_module.is_runtime_identity_verified() is True
+
+    generator = get_db()
+    session = next(generator)
+    try:
+        assert session.get_bind().dialect.name == "postgresql"
+        assert is_test_database_fallback_allowed(session) is False
+        assert session.execute(text("SELECT current_user")).scalar() == "exacerbalert_backend"
+    finally:
+        generator.close()
+
+
+# ==============================================================================
+# Stage 2: V4 (user-directory claim persisted), V5 (new_role binding, missing-clinician error)
+# ==============================================================================
+
+HARDENING_MIGRATION = PHASE_4C_DIR / "20261218_002_harden_role_update_and_assignment_creation.sql"
+
+
+def _role_of(user_id: str) -> str:
+    return _superuser_rows("SELECT raw_app_meta_data->>'role' FROM auth.users WHERE id = %s", (user_id,))[0][0]
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+@pytest.mark.parametrize(
+    ("claim_new_role", "requested_role"),
+    [(None, "administrator"), ("clinician", "administrator"), ("administrator", "clinician")],
+    ids=["claim-without-new-role", "claim-clinician-request-admin", "claim-admin-request-clinician"],
+)
+def test_update_user_role_requires_matching_new_role_claim(s45_gateway_env, claim_new_role, requested_role) -> None:
+    """SEC-07: the requested role must equal the verified claim's new_role; nothing changes otherwise."""
+    from backend.app.core.actor_claims import issue_actor_claim
+
+    env = s45_gateway_env
+    target = env["clinician_id"]
+    before = _role_of(target)
+    token = issue_actor_claim(
+        actor_id=env["admin_id"], role="administrator", action="UPDATE_ROLE", res_type="USER", res_id=target,
+        extra_claims={"new_role": claim_new_role} if claim_new_role else None,
+    )
+    with psycopg.connect(TEST_BACKEND_URL) as conn:
+        with pytest.raises(psycopg.errors.InvalidAuthorizationSpecification) as exc:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT set_config('app.actor_claims', %s, true)", (token,))
+                    cur.execute("SELECT * FROM public.update_user_role(%s, %s)", (target, requested_role))
+    assert exc.value.sqlstate == "28000"
+    assert exc.value.diag.message_primary.startswith("NEW_ROLE_MISMATCH:")
+    assert _role_of(target) == before
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_update_user_role_with_matching_claim_succeeds_over_http(s45_gateway_env) -> None:
+    """The backend binds new_role in its claim, so the API role update still works end to end."""
+    env = s45_gateway_env
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/admin/users/{env['clinician_id']}/role",
+            headers=env["headers"](env["admin_id"], "administrator"),
+            json={"role": "administrator"},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["role"] == "administrator"
+    assert _role_of(env["clinician_id"]) == "administrator"
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+@pytest.mark.parametrize(
+    "missing_clinician_id",
+    ["00000000-0000-4000-8000-000000000000", "ffffffff-ffff-4fff-8fff-ffffffffffff"],
+    ids=["sorts-before-admin", "sorts-after-admin"],
+)
+def test_missing_clinician_reports_not_found_in_both_lock_orders(s45_gateway_env, missing_clinician_id) -> None:
+    """BUG-09: a non-existent clinician is reported as not found regardless of UUID ordering."""
+    env = s45_gateway_env
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/admin/assignments",
+            headers=env["headers"](env["admin_id"], "administrator"),
+            json={"clinician_id": missing_clinician_id, "patient_id": env["patient_id"]},
+        )
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "CLINICIAN_NOT_FOUND"
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_user_directory_read_persists_claim_consumption(s45_gateway_env) -> None:
+    """V4: the LIST_USERS claim's JTI is committed, so the claim cannot be replayed."""
+    env = s45_gateway_env
+    count_sql = "SELECT count(*) FROM auth_internal.consumed_actor_claims"
+    (before,) = _superuser_rows(count_sql)[0]
+    with TestClient(app) as client:
+        response = client.get("/api/v1/admin/users", headers=env["headers"](env["admin_id"], "administrator"))
+    assert response.status_code == 200, response.text
+    (after,) = _superuser_rows(count_sql)[0]
+    assert after == before + 1
+
+
+@pytest.mark.skipif(not PG_READY, reason="Disposable local PostgreSQL 16 not configured")
+def test_hardening_migration_is_idempotent() -> None:
+    _apply_migration_file(HARDENING_MIGRATION)
+    _apply_migration_file(HARDENING_MIGRATION)
+    rows = _superuser_rows(
+        """
+        SELECT p.proname, p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner),
+               pg_catalog.has_function_privilege('exacerbalert_backend', p.oid, 'EXECUTE')
+        FROM pg_catalog.pg_proc p
+        WHERE p.pronamespace = 'public'::regnamespace
+          AND p.proname IN ('update_user_role', 'create_patient_assignment')
+        ORDER BY p.proname
+        """
+    )
+    assert rows == [
+        ("create_patient_assignment", True, "postgres", True),
+        ("update_user_role", True, "postgres", True),
+    ]

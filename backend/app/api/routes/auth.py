@@ -181,7 +181,8 @@ def get_me(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
             ) from exc
-    elif settings.ENVIRONMENT != "testing":
+    else:
+        # No database session: fail closed in every environment (no empty-assignment testing shortcut).
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -189,8 +190,6 @@ def get_me(
                 "message": "Database session is unavailable for patient assignment lookup.",
             },
         )
-    else:
-        active_pids = []
 
     authoritative_user = AuthenticatedUser(
         id=current_user.id,

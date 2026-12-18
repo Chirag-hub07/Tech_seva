@@ -1,14 +1,14 @@
 """API endpoints for Sensor Telemetry resources."""
 
 from datetime import timedelta
-from typing import List
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import Annotated, List
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.api.routes.patients import get_patient_or_404
 from backend.app.core.auth import require_authoritative_user, verify_patient_access
-from backend.app.database import get_db
+from backend.app.database import get_db, require_test_database_fallback
 from backend.app.models import SensorMeasurement
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
 from backend.app.schemas.measurement import (
@@ -33,7 +33,7 @@ router = APIRouter(prefix="/patients", tags=["Sensor Telemetry"])
     ),
 )
 def get_latest_measurements(
-    patient_id: int,
+    patient_id: Annotated[int, Path(gt=0, description="Patient identifier")],
     current_user: AuthenticatedUser = Depends(
         require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
     ),
@@ -68,7 +68,8 @@ def get_latest_measurements(
         )
         items = list(db.scalars(stmt).all())
     else:
-        # Generic fallback for SQLite / test environments
+        # Generic fallback for SQLite test environments (SQLite AND ENVIRONMENT=testing only)
+        require_test_database_fallback(db)
         sensors = db.scalars(
             select(SensorMeasurement.sensor_type)
             .where(SensorMeasurement.patient_id == patient_id)
@@ -110,7 +111,7 @@ def get_latest_measurements(
     ),
 )
 def get_measurements_series(
-    patient_id: int,
+    patient_id: Annotated[int, Path(gt=0, description="Patient identifier")],
     sensor_type: SensorType = Query(..., description="Sensor type: BRI, EI, MI, PEI, PRVI, SHRI, SII, SQI"),
     range: TimeRange = Query(TimeRange.SEVEN_DAYS, description="Time window: 7d, 14d, 30d, 60d, 90d, all"),
     limit: int = Query(500, ge=1, le=1000, description="Maximum measurement rows to return"),

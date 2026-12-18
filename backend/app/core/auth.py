@@ -13,7 +13,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 from backend.app.config import settings
 from backend.app.core.db_errors import log_database_error
-from backend.app.database import get_db
+from backend.app.database import get_db, is_test_database_fallback_allowed
 from backend.app.schemas.auth import AuthenticatedUser, UserRole
 
 logger = logging.getLogger("backend.app.auth")
@@ -486,7 +486,11 @@ def get_authoritative_user_status(user_id: str, db: Any) -> Optional[Dict[str, A
             log_database_error(logger, "authoritative_status_lookup", exc, user_id=user_id)
             raise AuthoritativeStatusError("Unable to verify authoritative account status.") from exc
 
-    # SQLite test fixture path
+    # SQLite test fixture path: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+    if not is_test_database_fallback_allowed(db):
+        logger.error("Refusing non-PostgreSQL authoritative status lookup outside the SQLite testing environment.")
+        raise AuthoritativeStatusError("Authoritative account status requires the PostgreSQL database.")
+
     try:
         has_auth_table = db.execute(
             text("SELECT 1 FROM auth.sqlite_master WHERE type='table' AND name='users'")
@@ -560,15 +564,14 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
             )
 
         if db is None:
-            if settings.ENVIRONMENT != "testing":
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "AUTH_STATUS_UNAVAILABLE",
-                        "message": "Authoritative account status verification is unavailable.",
-                    },
-                )
-            return current_user
+            # No database session: fail closed in every environment (no token-only testing shortcut).
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "AUTH_STATUS_UNAVAILABLE",
+                    "message": "Authoritative account status verification is unavailable.",
+                },
+            )
 
         try:
             user_status = get_authoritative_user_status(current_user.id, db)
@@ -612,14 +615,20 @@ def require_authoritative_user(allowed_roles: Union[UserRole, List[UserRole]]):
                         banned_until = datetime.strptime(banned_until.split(".")[0], "%Y-%m-%d %H:%M:%S")
                     except Exception:
                         pass
-            if hasattr(banned_until, "tzinfo"):
-                if banned_until.tzinfo is None:
-                    banned_until = banned_until.replace(tzinfo=timezone.utc)
-                if banned_until > now:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
-                    )
+            if not isinstance(banned_until, datetime):
+                # Unparseable ban timestamp: fail closed rather than silently ignoring the ban.
+                logger.error(f"Unparseable banned_until value for user {current_user.id}; denying access.")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
+                )
+            if banned_until.tzinfo is None:
+                banned_until = banned_until.replace(tzinfo=timezone.utc)
+            if banned_until > now:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "ACCOUNT_BANNED", "message": "User account is suspended."},
+                )
 
         # Check authoritative role (detect demotion or missing role)
         db_role_str = user_status.get("role")
@@ -703,6 +712,9 @@ def has_active_patient_assignment(user_id: str, patient_id: Union[str, int], db:
             log_database_error(logger, "active_assignment_check", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to verify patient assignment.") from exc
     else:
+        # Test-only fallback: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+        if not is_test_database_fallback_allowed(db):
+            raise AssignmentLookupError("Patient assignment verification requires the PostgreSQL database.")
         query = text("""
             SELECT 1 FROM clinician_patient_assignments
             WHERE clinician_id = :cid
@@ -751,6 +763,9 @@ def get_active_patient_assignments(user_id: str, db: Any) -> List[int]:
             log_database_error(logger, "active_assignments_query", exc, user_id=user_id)
             raise AssignmentLookupError("Unable to retrieve active patient assignments.") from exc
     else:
+        # Test-only fallback: permitted ONLY for SQLite sessions when ENVIRONMENT=testing (fail closed otherwise)
+        if not is_test_database_fallback_allowed(db):
+            raise AssignmentLookupError("Patient assignment lookup requires the PostgreSQL database.")
         query = text("""
             SELECT patient_id FROM clinician_patient_assignments
             WHERE clinician_id = :cid
@@ -776,14 +791,13 @@ def verify_patient_access(
     - Clinicians: When db is provided, verifies active assignment directly against
       clinician_patient_assignments (WHERE revoked_at IS NULL).
       Denies access immediately (HTTP 403 FORBIDDEN_PATIENT_ACCESS) if assignment is missing or revoked.
-      When db is None, falls back to token claims (user.can_access_patient).
     - Administrators: Least privilege enforced. Clinical data access is NOT granted
       automatically. If db is provided, requires active assignment in clinician_patient_assignments.
       If unauthorized, raises HTTP 403 FORBIDDEN_CLINICAL_ACCESS.
-      When db is None, falls back to token claims.
+    - No database session: fails closed with HTTP 503 in every environment (token claims are never trusted).
     - Other/unassigned roles: Denied with HTTP 403 FORBIDDEN_UNASSIGNED_ROLE.
     """
-    if db is None and settings.ENVIRONMENT != "testing":
+    if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -808,15 +822,6 @@ def verify_patient_access(
                         "message": f"Access denied. Clinician is not authorized to access records for patient {patient_id}.",
                     },
                 )
-        else:
-            if not user.can_access_patient(patient_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "FORBIDDEN_PATIENT_ACCESS",
-                        "message": f"Access denied. Clinician is not authorized to access records for patient {patient_id}.",
-                    },
-                )
     elif user.role == UserRole.ADMINISTRATOR:
         if db is not None:
             try:
@@ -827,15 +832,6 @@ def verify_patient_access(
                     detail={"code": "AUTH_STATUS_UNAVAILABLE", "message": str(exc)},
                 ) from exc
             if not is_assigned:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "FORBIDDEN_CLINICAL_ACCESS",
-                        "message": "Access denied. Administrator role does not grant clinical data access without explicit patient assignment.",
-                    },
-                )
-        else:
-            if not user.can_access_patient(patient_id):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={

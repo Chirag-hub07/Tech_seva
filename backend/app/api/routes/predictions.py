@@ -1,7 +1,7 @@
 """API endpoints for Model Prediction resources."""
 
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import Annotated, Optional
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/patients", tags=["Predictions"])
     ),
 )
 def get_latest_prediction(
-    patient_id: int,
+    patient_id: Annotated[int, Path(gt=0, description="Patient identifier")],
     current_user: AuthenticatedUser = Depends(
         require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
     ),
@@ -69,7 +69,7 @@ def get_latest_prediction(
     description="Retrieve chronological prediction history for an existing patient.",
 )
 def get_prediction_history(
-    patient_id: int,
+    patient_id: Annotated[int, Path(gt=0, description="Patient identifier")],
     limit: int = Query(50, ge=1, le=200, description="Page limit"),
     offset: int = Query(0, ge=0, description="Page offset"),
     current_user: AuthenticatedUser = Depends(

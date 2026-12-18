@@ -1,7 +1,7 @@
 """API endpoints for Patient resources with RBAC and patient-level authorization."""
 
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import Annotated, Optional
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -40,7 +40,7 @@ def get_patient_or_404(patient_id: int, db: Session) -> Patient:
 def list_patients(
     limit: int = Query(50, ge=1, le=200, description="Maximum patient records to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
-    country: Optional[str] = Query(None, description="Optional filter by country (e.g. GERMANY, SPAIN)"),
+    country: Optional[str] = Query(None, max_length=64, description="Optional filter by country (e.g. GERMANY, SPAIN)"),
     current_user: AuthenticatedUser = Depends(
         require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
     ),
@@ -110,7 +110,7 @@ def list_patients(
     description="Retrieve detailed participant record by unique numeric ID (requires patient authorization).",
 )
 def get_patient(
-    patient_id: int,
+    patient_id: Annotated[int, Path(gt=0, description="Patient identifier")],
     current_user: AuthenticatedUser = Depends(
         require_authoritative_user([UserRole.CLINICIAN, UserRole.ADMINISTRATOR])
     ),
