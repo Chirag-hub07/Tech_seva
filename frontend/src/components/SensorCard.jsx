@@ -9,6 +9,7 @@ import {
   Wind,
   Zap,
 } from 'lucide-react'
+import { extractPrimaryMetric } from '../utils/sensorMetrics'
 
 const SENSOR_META = {
   BRI: {
@@ -88,10 +89,11 @@ export default function SensorCard({ measurement }) {
     accent: '#0d9488',
   }
 
+  const metric = extractPrimaryMetric(measurement)
   const values = measurement.measurements || measurement.values || {}
-  const rawValue = Object.values(values)[0] ?? measurement.value
-  const displayVal = typeof rawValue === 'number' ? rawValue : '—'
-  const isValid = measurement.is_valid !== false
+  const rawValue = metric.rawValue ?? Object.values(values)[0] ?? measurement.value
+  const displayVal = typeof rawValue === 'number' ? rawValue : metric.formattedValue || '—'
+  const isValid = metric.isValid !== false
   const IconComponent = meta.Icon
 
   return (
@@ -102,7 +104,7 @@ export default function SensorCard({ measurement }) {
           <span>{code}</span>
         </div>
         <span className={`sensor-status-chip ${isValid ? 'valid' : 'invalid'}`}>
-          {isValid ? 'Valid Telemetry' : 'Check Sensor'}
+          {metric.isValid === false ? 'Check Sensor' : metric.isValid === null ? 'Unverified' : 'Valid Telemetry'}
         </span>
       </div>
 

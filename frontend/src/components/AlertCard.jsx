@@ -1,4 +1,4 @@
-import { AlertTriangle, BellRing, Check, CheckCircle2, Clock } from 'lucide-react'
+import { AlertTriangle, BellRing, Check, Clock } from 'lucide-react'
 import { formatDate } from './RiskCard'
 
 export default function AlertCard({ alert, onAcknowledge }) {
@@ -30,7 +30,7 @@ export default function AlertCard({ alert, onAcknowledge }) {
         <small className="alert-source-subtext">Trigger: Exacerbation Early Warning Rule Engine</small>
       </div>
 
-      {isPending && (
+      {isPending && onAcknowledge && (
         <button
           type="button"
           className="alert-ack-btn"
